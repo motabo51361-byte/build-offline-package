@@ -2,16 +2,22 @@
 
 在 Windows 製作繁體中文與英文雙向翻譯的離線套件，供 Windows 或 Linux 主機部署。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
 
-**已有 v2.0.0 下載資料，或 STEP 3 顯示 `other, exit 255`？** 先保留原本的 `.translator-v2`，確認使用本版腳本，再依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
+**直接執行即可開始新建置。** 在腳本所在目錄開啟 PowerShell，執行下列指令，依提示輸入 Translator 端點與金鑰。
+
+```powershell
+.\build-offline-package.ps1
+```
+
+已有下載資料或 STEP 3 顯示 `other, exit 255` 時，可依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
 
 | 要做的事 | v2.0.1 的執行方式 | 會下載嗎？ |
 | --- | --- | --- |
 | 沿用既有建置 | [`-RecoverLocal <Build ID>` 或 `-Resume <Build ID>`](#23-接續建置) | 不會。缺件或驗證失敗就停止。 |
-| 從頭建置 | [`-AllowDownload`](#21-第一次建置) | 會下載映像檔、模型與授權。 |
-| 新建置，已有指定的 MCR 映像檔 | [`-AllowDownload -UseLocalImage`](#21-第一次建置) | 仍會下載模型與授權。 |
+| 從頭建置 | [直接執行腳本](#21-第一次建置) | 會下載映像檔、模型與授權。 |
+| 新建置，已有指定的 MCR 映像檔 | [`-UseLocalImage`](#21-第一次建置) | 仍會下載模型與授權。 |
 | 部署、更新或回復 | [Windows](#3-windows-離線執行下載好的-docker-image) 或 [Linux](#5-linux-離線執行下載好的-docker-image) | 使用已帶到主機的套件。 |
 
-**從 v2.0.0 升級時請留意**，不帶參數會停止，`-Resume` 已改為純本機接續，`-RefreshModels` 已移除。新建置只嘗試下載一次模型與授權。成功後保留原工作目錄和驗證副本。
+**從 v2.0.0 升級時請留意**，`-Resume` 已改為純本機接續，`-RefreshModels` 已移除。新建置只嘗試下載一次模型與授權。成功後保留原工作目錄和驗證副本。
 
 ## 目錄
 
@@ -469,31 +475,30 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 **下載映像檔、模型與授權**
 
 ```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -AllowDownload
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild
 ```
 
 **使用本機已有的映像檔，仍下載模型與授權**
 
 ```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -AllowDownload -UseLocalImage -ImageTag latest
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -UseLocalImage -ImageTag latest
 ```
 
 第二個範例會查找本機的 `mcr.microsoft.com/azure-cognitive-services/translator/text-translation:latest`，找不到就停止。若只有先前建置的映像 TAR 和完整模型，請使用 `-RecoverLocal`。
 
 ## 2.2 參數與預設值
 
-同一次執行只能選擇 `-RecoverLocal`、`-Resume`、`-AllowDownload` 其中一種模式。使用 `Get-Help .\build-offline-package.ps1 -Detailed` 可查看範例，不會啟動建置。
+不帶參數或只指定 `-BuildRoot` 時，腳本會建立新的 Build ID 並開始建置。若要接續舊建置，請擇一使用 `-RecoverLocal` 或 `-Resume`。使用 `Get-Help .\build-offline-package.ps1 -Detailed` 可查看範例，不會啟動建置。
 
 | 參數 | 預設值 | 用途 |
 | --- | --- | --- |
 | `-BuildRoot` | 目前 PowerShell 目錄 | 本機建置根目錄。同一根目錄一次只允許一個建置程序。 |
 | `-RecoverLocal` | 未指定 | 以 Build ID 驗證既有下載並接續封裝。無須端點或金鑰。 |
 | `-Resume` | 未指定 | 本版與 `-RecoverLocal` 相同。請勿用舊版腳本執行此指令。 |
-| `-AllowDownload` | 關閉 | 明確允許建立新 Build ID 並連網下載。不能與本機接續參數混用。 |
 | `-MinFreeGB` | `10` | 執行前要求的最低可用 GiB。另有封裝空間檢查。 |
 | `-ReadyTimeoutSeconds` | `300` | 等待驗證容器的 `/ready`，可設 30 至 3600 秒。 |
 
-下列參數只供 `-AllowDownload` 使用。
+下列參數只適用於新建置。
 
 | 參數 | 預設值 | 用途 |
 | --- | --- | --- |
@@ -527,7 +532,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | Image TAR、`image.json` 都在，但 Docker 快取已移除 | 先核對 SHA-256 和 TAR 標籤，再以 `docker load` 載入本機 TAR，確認 Image ID。 |
 | STEP 3 回傳 255，尚無 `models.json` | 從 `models/Config` 讀取唯一的環境設定和 JSON 路由，檢查四組模型、manifest 與 `license.dat`。全部通過離線實測後建立檢查點。 |
 | 已有 `models.json` | 核對原有檔案雜湊，重新測試離線服務。已存在的套件只核對校驗檔，不覆寫。 |
-| 只有 Image、模型未下載完、授權失效或設定無法判定 | 停止並保留資料。先找回同一次建置的完整檔案。確定要重新下載時，另用 `-AllowDownload` 建立新批次。 |
+| 只有 Image、模型未下載完、授權失效或設定無法判定 | 停止並保留資料。先找回同一次建置的完整檔案。若要重新下載，直接執行腳本建立新批次。 |
 
 本機接續只能使用已落盤的完整檔案，不支援從網路續傳某個未完成模型的剩餘位元組。下載量或退出碼都不足以證明模型可用。
 

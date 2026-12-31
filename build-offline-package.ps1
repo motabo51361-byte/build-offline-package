@@ -6,14 +6,15 @@ Build or recover an Azure AI Translator en/zh-Hant offline package on Windows.
 -RecoverLocal reads an existing v2 build and uses a separate local-<id> directory.
 -Resume is also local-only. Neither mode uses keys, endpoint checks or pull.
 Missing, ambiguous or changed input stops the build. The original workspace is retained.
-An online build requires a new ID and explicit -AllowDownload. No automatic model retries.
+Running without a build ID starts a new build and prompts for the endpoint and key.
+.EXAMPLE
+.\build-offline-package.ps1
+Start a new build in the current directory.
 .EXAMPLE
 .\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -RecoverLocal 20260508_150000_1a2b3c4d
-.EXAMPLE
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -AllowDownload
-Start a new build that downloads the image, models and license.
+Verify an existing download without contacting Azure.
 #>
-[CmdletBinding(DefaultParameterSetName='Local')]
+[CmdletBinding(DefaultParameterSetName='New')]
 param(
     [string]$BuildRoot = (Get-Location).Path,
     [Parameter(ParameterSetName='Local')]
@@ -22,8 +23,6 @@ param(
     [Parameter(ParameterSetName='ResumeLocal')]
     [ValidatePattern('^\d{8}_\d{6}_[a-f0-9]{8}$')]
     [string]$Resume,
-    [Parameter(ParameterSetName='New')]
-    [switch]$AllowDownload,
     [Parameter(ParameterSetName='New')]
     [ValidatePattern('^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$')]
     [string]$ImageTag = 'latest',
@@ -54,9 +53,8 @@ $yamlName = 'run-disconnected-container-docker-compose.yaml'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $buildId = $RecoverLocal
 if ($Resume) { $buildId = $Resume }
-$online = !$buildId -and $AllowDownload.IsPresent
-if (!$buildId -and !$online) { throw 'No action taken. Specify -RecoverLocal <build-id>. Downloads are disabled by default.' }
-if (!$buildId) { $buildId = (Get-Date -Format 'yyyyMMdd_HHmmss_') + [guid]::NewGuid().ToString('N').Substring(0,8) }
+$online = $PSCmdlet.ParameterSetName -eq 'New'
+if ($online) { $buildId = (Get-Date -Format 'yyyyMMdd_HHmmss_') + [guid]::NewGuid().ToString('N').Substring(0,8) }
 $project = 'tr' + $buildId.ToLowerInvariant()
 $logPath = $null
 $lock = $null
@@ -266,7 +264,7 @@ function Test-ImageTar([string]$Path, [string]$Tag) {
 }
 
 function Start-NewDownload {
-    # Only explicit new builds reach this function. Never move, refresh or retry existing models.
+    # Only new builds reach this function. Never move, refresh or retry existing models.
     if (!$online -or $localOnly) { throw 'Online build not requested.' }
     Assert-Endpoint
     $id = Get-SourceImage $ImageTag
@@ -288,7 +286,7 @@ function Start-NewDownload {
     $prefix = Get-ComposeArgs "$project-dl" $downloadYaml
     [IO.File]::WriteAllText($downloadYaml, (Get-DownloadYaml), $utf8)
     $attempt = 1
-    Write-Status 'STEP 3  One authorized model and license download.'
+    Write-Status 'STEP 3  Download models and license.'
     try {
         $r = Invoke-Docker ($prefix + @('up','--exit-code-from',$service,'--pull','never','--no-build')) -Download -QuietFailure
         $reason = Get-Failure $r.Text $r.Code
