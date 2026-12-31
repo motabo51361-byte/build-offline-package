@@ -1,6 +1,6 @@
 # Azure AI Translator 離線套件建置與部署指南
 
-在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.4），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
+在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.5），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
 
 | 你手上的資料 | 從哪裡開始 | 是否連線下載 |
 | --- | --- | --- |
@@ -173,7 +173,8 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 [RUN  ] 3/6 Models 00:02:07  RX 400.0 MiB  3.15 MiB/s  0 files saved
 [OK   ] 3/6  Models             00:17:05  4 files found
 [OK   ] 4/6  File validation    00:00:48  4 models, config, license
-[LIC  ] Expires <授權到期時間>
+[LIC  ] Expires 2027-06-01 00:00:00 (time zone not reported)
+[LIC  ] Days remaining 389 (estimated) | As of 2026-05-08 (local +08:00)
 [OK   ] 5/6  Offline service    00:00:40  5 checks passed, container removed
 [OK   ] 6/6  Package            00:02:10  SHA-256 and report verified
 [CLEAN] Removed Docker image translator-offline:<tag>
@@ -236,9 +237,11 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | 區段 | 可查到的資訊 |
 | --- | --- |
 | 開頭 | Build ID、建立批次的腳本版本、產生報告的腳本版本、語言清單、壓縮檔名及 SHA-256。 |
-| `[License]` | `Valid from` 生效時間、`Expires` 到期時間及離線 API 實測結果。日期採用容器啟動日誌的明確訊息。只回報到期日時，生效日顯示 `Not reported`。請勿將建置日視為授權起日。 |
+| `[License]` | `Valid from` 生效時間、`Expires` 到期時間、`Days remaining` 剩餘天數、`As of` 計算基準日及離線 API 實測結果。詳見[授權與使用量紀錄](#授權與使用量紀錄)。 |
 | `[Container image]` | MCR 來源、映像建置編號、平台、離線標籤、完整 Image ID 及映像 TAR 的 SHA-256。若有 OCI 版本標籤也會列出。即使來源是 `latest`，仍可用 Image ID 辨識實際映像。 |
 | `[Models]` | 逐一列出語言方向、用途、完整模型目錄和末尾的十位版本碼。另列出 manifest 提供的模型版本、訓練程式版本及訓練 ID。例如 `generalnn` 和 `generalnn_translit` 分別列為翻譯與轉寫模型。 |
+
+同一批次若在另一天接續成功，且報告只有剩餘天數或基準日不同，腳本會保留原檔，另存為 `package-info-<Build ID>-yyyy-MM-dd.txt`。請依主控台的 `Report` 路徑查閱。
 
 `Not reported` 表示來源未提供可辨識的值。`time zone not reported` 表示時間沒有附時區。報告不含 Azure 金鑰、端點、授權檔內容或原始日誌。請先核對報告的檔名及 `Package SHA-256` 與實際交付檔案一致。
 
@@ -268,7 +271,11 @@ compose_config/dotnet_translate/TranslateFiles/
 
 ## 授權與使用量紀錄
 
-- **建置時**，`LIC` 來自隔離容器的啟動日誌。日期以 `yyyy-MM-dd HH:mm:ss` 顯示，來源有時區時會保留。`time zone not reported` 表示來源未標明時區。`Expiry unavailable` 表示未能從日誌辨識日期，無法據此判斷是否過期。腳本不會用檔案日期推算效期或自行比較剩餘天數。
+**建置時**，腳本從隔離容器的啟動日誌讀取授權日期，並在 `LIC`、日誌與 TXT 報告顯示剩餘天數。報告記錄的是查驗當天的結果，開啟 TXT 不會重新計算。
+
+- `Valid from` 只採用容器明確回報的生效日。若只有到期日，此欄顯示 `Not reported`。腳本不使用 `license.dat` 的建立日期、下載日或建置日推算生效日。
+- `Days remaining` 為到期日期減去 `As of` 日期的日曆天數，只比較日期。到期當天和已過期都顯示 0，並分別標示 `expiry date today` 或 `past expiry date`。是否仍能使用以容器判定為準。
+- 到期時間有 `UTC`、`Z` 或明確時差時，採用該時區的當日日期。未提供時區時，採建置機本機日期並標示 `estimated`。若無可辨識的到期日，剩餘天數顯示 `Not reported`。
 - **部署後**，可在主機查詢容器最近一次啟動的授權訊息。若查不到，請核對該批次的建置日誌及 Azure 資源資訊。
 - **到期前**，確認 Azure 資源的離線授權資格與方案，使用需要的語言重新建置，確認新的效期，再依[更新與回復](#更新與回復)部署。`-RecoverLocal` 會沿用既有授權。
 - **保留使用量紀錄**。Compose 將 `Mounts:Output` 指向容器的 `/logs`，對應主機的 `azure-ai-translator/logs/`。請確保容器可寫入，並在移除舊版目錄前依組織規範保存紀錄。詳見 [Microsoft 離線容器使用量說明](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run)。

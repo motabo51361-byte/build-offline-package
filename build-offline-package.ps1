@@ -8,7 +8,7 @@ Build or recover an Azure AI Translator offline package on Windows.
 Missing, ambiguous or changed input stops the build and preserves the workspace.
 New builds prompt for languages, endpoint and key. English is always included.
 After verification, save package-info-<Build ID>.txt with the image, models and
-license dates in archive. Only then clean up the unused
+license dates and remaining calendar days in archive. Only then clean up the unused
 Docker image and this build's original and local working directories only.
 Packages, checksums and logs stay in archive. -UseLocalImage keeps the source tag.
 .PARAMETER Languages
@@ -56,7 +56,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$version = '2.0.4'
+$version = '2.0.5'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
 $tarName = 'oci-azure-translator-text-translation.tar'
@@ -78,7 +78,7 @@ $buildLanguages = @('en','zh-Hant')
 $ui = @{
     Live=$false; Width=0; Step=0; Name=''; Timer=$null; Detail=''
     BuildTimer=[Diagnostics.Stopwatch]::StartNew()
-    DownloadExit=$null; ValidFrom=''; Expiry=''; Archive=''; Sum=''; Digest=''; Report=''
+    DownloadExit=$null; ValidFrom=''; Expiry=''; LicenseDays=$null; Archive=''; Sum=''; Digest=''; Report=''
 }
 try { $ui.Live = $Host.Name -eq 'ConsoleHost' -and ![Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 72 } catch {}
 
@@ -164,6 +164,41 @@ function Get-ModelFileCount([string]$Directory) {
         Where-Object { $_.Length -gt 0 }).Count
 }
 
+function Get-LicenseDays([string]$Expiry, [DateTimeOffset]$Now = [DateTimeOffset]::Now) {
+    # Calendar days, evaluated once for the console, log and report. Use the
+    # date at the license offset when supplied, otherwise estimate locally.
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $zone = 'local ' + $Now.ToString('zzz', $culture)
+    $estimated = $true
+    $display = 'Not reported'
+    if ($Expiry -cmatch '^(?<date>[0-9]{4}-[0-9]{2}-[0-9]{2})(?: [0-9]{2}:[0-9]{2}:[0-9]{2})?(?: (?<zone>Z|UTC|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00)))?\z') {
+        $day = $Matches.date
+        $offset = $Matches.zone
+        if ($offset) {
+            $estimated = $false
+            if ($offset -in 'Z','UTC') {
+                $Now = $Now.ToUniversalTime()
+                $zone = 'UTC'
+            } else {
+                $delta = [TimeSpan]::ParseExact($offset.Substring(1), 'hh\:mm', $culture)
+                if ($offset[0] -eq '-') { $delta = $delta.Negate() }
+                $Now = $Now.ToOffset($delta)
+                $zone = $offset
+            }
+        }
+        $expiryDay = [datetime]::MinValue
+        if ([datetime]::TryParseExact($day, 'yyyy-MM-dd', $culture, [Globalization.DateTimeStyles]::None, [ref]$expiryDay)) {
+            $days = ($expiryDay.Date - $Now.Date).Days
+            $display = [string][math]::Max(0, $days)
+            if ($estimated) { $display += ' (estimated)' }
+            if ($days -eq 0) { $display += ' (expiry date today)' }
+            if ($days -lt 0) { $display += ' (past expiry date)' }
+        }
+    }
+    $date = $Now.ToString('yyyy-MM-dd', $culture)
+    return [pscustomobject]@{ Display=$display; Date=$date; AsOf="$date ($zone)" }
+}
+
 function Show-LicenseInfo([string]$Text) {
     $ui.ValidFrom = Get-LicenseDate $Text -Start
     $ui.Expiry = Get-LicenseExpiry $Text
@@ -176,6 +211,10 @@ function Show-LicenseInfo([string]$Text) {
         Write-BuildBadge 'LIC' $label DarkYellow
     }
     Write-Status "  License: $label"
+    $ui.LicenseDays = Get-LicenseDays $ui.Expiry
+    $remaining = "Days remaining $($ui.LicenseDays.Display) | As of $($ui.LicenseDays.AsOf)"
+    Write-BuildBadge 'LIC' $remaining DarkBlue
+    Write-Status "  License: $remaining"
 }
 
 function Get-LicenseDate([string]$Text, [switch]$Start) {
@@ -1154,8 +1193,10 @@ function New-PackageReportText($Checkpoint, $ImageInfo) {
         '[License]'
         "Valid from         $(Format-ReportDate $ui.ValidFrom)"
         "Expires            $(Format-ReportDate $ui.Expiry)"
+        "Days remaining     $($ui.LicenseDays.Display)"
+        "As of              $($ui.LicenseDays.AsOf)"
         'Offline API test   Passed'
-        'Dates are from the container log. Not reported means the date was unavailable.'
+        'License dates come from the container log. Days remaining is a calendar-day snapshot.'
         ''
         '[Container image]'
         "Source             $source"
@@ -1177,7 +1218,7 @@ function New-PackageReportText($Checkpoint, $ImageInfo) {
             "  Training ID        $($model.TrainingID)"
         }
     )
-    # Keep the report deterministic so a retry can reuse an identical file.
+    # Keep repeated reports stable within the same calendar day.
     return ($lines -join [Environment]::NewLine) + [Environment]::NewLine
 }
 
@@ -1187,6 +1228,15 @@ function Publish-PackageReport($Checkpoint, $ImageInfo) {
     }
     $text = New-PackageReportText $Checkpoint $ImageInfo
     $report = Join-Path $archiveDir "package-info-$buildId.txt"
+    if (Test-Path -LiteralPath $report) {
+        Assert-Plain $report
+        $previous = [IO.File]::ReadAllText($report, $utf8)
+        # A retry on another day must not overwrite the earlier snapshot.
+        $snapshot = '(?m)^(?:Days remaining|As of) +[^\r\n]*\r?\n'
+        if ($previous -cne $text -and ($previous -creplace $snapshot,'') -ceq ($text -creplace $snapshot,'')) {
+            $report = Join-Path $archiveDir "package-info-$buildId-$($ui.LicenseDays.Date).txt"
+        }
+    }
     if (!(Test-Path -LiteralPath $report)) {
         $temp = Join-Path $runDir ('report-' + [guid]::NewGuid().ToString('N') + '.tmp')
         [IO.File]::WriteAllText($temp, $text, $utf8)
@@ -1244,7 +1294,8 @@ function Remove-VerifiedBuildWorkspace {
     $name = "package-azure-ai-translator-container-$buildId.tar.gz"
     if ($workRoot -cne $base -or $sourceDir -cne $original -or $runDir -cne $staging -or
         $published.Package.Name -ine $ui.Archive -or $published.Checksum.Name -ine $ui.Sum -or
-        $published.Report.Name -ine (Join-Path $output "package-info-$buildId.txt") -or
+        $published.Report.Name -notin @((Join-Path $output "package-info-$buildId.txt"),
+            (Join-Path $output "package-info-$buildId-$($ui.LicenseDays.Date).txt")) -or
         $ui.Archive -cne (Join-Path $output $name) -or
         $ui.Sum -cnotin @((Join-Path $output 'SHA256SUMS.txt'), (Join-Path $output "SHA256SUMS-$buildId.txt"))) {
         throw 'Workspace or package path does not match this build.'
@@ -1364,7 +1415,7 @@ try {
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
-    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2','2.0.3',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2','2.0.3','2.0.4',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
     if ($null -ne $meta.PSObject.Properties['Languages']) {
         $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
     }
