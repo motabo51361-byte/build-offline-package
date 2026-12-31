@@ -1,543 +1,121 @@
-# Azure AI Translator Offline Package Builder v2.0.2
+# Azure AI Translator 離線套件建置與部署指南
 
-在 Windows 選擇翻譯語言並製作離線套件，供 Windows 或 Linux 主機部署。預設為英文與繁體中文。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
+在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)，選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
 
-**v2.0.2 會在建置及驗證都成功後自動清理建置用 Docker 映像。** 不需額外參數。建置或驗證失敗時會保留映像。清理不會刪除磁碟上的映像 TAR、模型、授權或交付套件。詳見[自動清理規則](#建置後的-docker-image)。
-
-**直接執行即可開始新建置。** 在腳本所在目錄開啟 PowerShell，執行下列指令，先選語言，再依提示輸入 Translator 端點與金鑰。
-
-```powershell
-.\build-offline-package.ps1
-```
-
-語言選單可按 Enter 沿用英文與繁中，或輸入 `1,3,4` 選擇繁中、日文與韓文。也可以使用 `-Languages 'zh-Hant,ja,ko'` 跳過選單。英文會自動加入。
-
-已有下載資料或 STEP 3 顯示 `other, exit 255` 時，可依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
-
-| 要做的事 | v2.0.2 的執行方式 | 會下載嗎？ |
+| 你手上的資料 | 從哪裡開始 | 是否連線下載 |
 | --- | --- | --- |
-| 沿用既有建置 | [`-RecoverLocal <Build ID>` 或 `-Resume <Build ID>`](#23-接續建置) | 不會。缺件或驗證失敗就停止。 |
-| 從頭建置 | [直接執行腳本](#21-第一次建置) | 會下載映像檔、模型與授權。 |
-| 新建置，已有指定的 MCR 映像檔 | [`-UseLocalImage`](#21-第一次建置) | 仍會下載模型與授權。 |
-| 部署、更新或回復 | [Windows](#3-windows-離線執行下載好的-docker-image) 或 [Linux](#5-linux-離線執行下載好的-docker-image) | 使用已帶到主機的套件。 |
+| Azure Translator 端點與金鑰 | [第一次建置](#第一次建置) | 下載 Docker 映像、模型與授權 |
+| 建置機已備妥 MCR 來源映像 | [使用本機映像](#使用本機映像) | 下載模型與授權 |
+| 上次的 `.translator-v2` 工作目錄 | [接續建置](#接續建置) | 只使用本機資料 |
+| `.tar.gz` 和 `SHA256SUMS.txt` | [Windows 部署](#windows-部署) 或 [Linux 部署](#linux-部署) | 從套件載入映像 |
+| 正在運作的離線服務 | [更新與回復](#更新與回復) | 使用已帶到主機的套件 |
 
-**從 v2.0.0 升級時請留意**，`-Resume` 已改為純本機接續，`-RefreshModels` 已移除。新建置只嘗試下載一次模型與授權。成功後保留原工作目錄和驗證副本。
+**查閱其他主題**　[語言選擇](#選擇語言) · [參數](#建置參數) · [進度與結果](#判讀建置結果) · [映像清理](#建置後的映像清理) · [交付](#交付套件) · [授權管理](#授權與使用量紀錄) · [部署設定](#啟動前的部署設定) · [排錯](#疑難排解) · [安裝 Docker Desktop](#附錄-安裝-docker-desktop)
 
-## 目錄
+## 第一次建置
 
-1. [Docker Desktop 安裝指南 Windows 11 + WSL2](#1-docker-desktop-安裝指南-windows-11--wsl2)
-2. [執行 build-offline-package.ps1](#2-執行-build-offline-packageps1)
-3. [Windows 離線執行下載好的 Docker image](#3-windows-離線執行下載好的-docker-image)
-4. [Windows 更新既有離線伺服器上的 image 與 models](#4-windows-更新既有離線伺服器上的-image-與-models)
-5. [Linux 離線執行下載好的 Docker image](#5-linux-離線執行下載好的-docker-image)
-6. [Linux 更新既有離線伺服器上的 image 與 models](#6-linux-更新既有離線伺服器上的-image-與-models)
-7. [參考文件](#7-參考文件)
+### 準備建置機
 
----
+1. 準備一台可連網的 Windows x64 電腦、Windows PowerShell 5.1 或 PowerShell 7、Docker Desktop（Linux 容器模式）、Docker Compose 及 Windows 的 `tar.exe`。尚未安裝 Docker 請先看[安裝附錄](#附錄-安裝-docker-desktop)。
+2. 確認 Azure Translator 資源已取得離線容器使用資格，並已設定對應的承諾用量方案。在 Azure 入口網站的「金鑰與端點」取得 HTTPS 端點及資源金鑰。請依 [Microsoft 離線容器說明](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run)確認申請條件及所需 CPU 與記憶體。
+3. 在 GitHub 開啟 [PowerShell 腳本](./build-offline-package.ps1)，按 **Download raw file** 下載到本機，在腳本所在目錄開啟 PowerShell。另選一個可讀寫、限制存取的本機目錄存放資料，例如 `D:\TranslatorBuild`。請避開 Git 儲存庫和雲端同步資料夾。
+4. 為原始資料、驗證副本、壓縮檔和解壓副本預留約四份資料的空間，另需容納 Docker 映像。語言越多，通常需要越多磁碟空間及記憶體。
 
-# 1. Docker Desktop 安裝指南 Windows 11 + WSL2
-
-若已安裝 Docker Desktop，可直接查看第 1.6 節。安裝 WSL、Ubuntu、Docker Desktop 或首次使用 `hello-world` 都可能下載檔案。頻寬受限時可先執行 `docker version` 與 `docker compose version`，略過 `hello-world` 範例。
-
-## 1.1 系統需求
-
-Docker Desktop 在 Windows 11 上建議使用 WSL 2 backend。WSL 2 是 Docker Desktop 在 Windows 上執行 Linux containers 的主要後端之一，Docker Desktop 會透過 WSL 2 提供 Linux kernel、檔案系統整合與 container runtime。
-
-基本需求。
-
-- Windows 11 64-bit，建議 Enterprise / Pro / Education。
-- WSL 2 已安裝並啟用。
-- BIOS / UEFI 已開啟 hardware virtualization。
-- CPU 支援 Second Level Address Translation，通常現代 Intel / AMD CPU 皆支援。
-- 確認 Windows 與 Docker 的記憶體、CPU 和磁碟空間足以載入模型。請依 [Translator 容器規格](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run) 與語言數量規劃。
-- Docker Desktop 不支援 Windows Server 作為 Docker Desktop 執行環境。
-- 企業商業使用需確認 Docker Desktop 授權條款。
-
-檢查 Windows 版本。
+先執行以下檢查。
 
 ```powershell
-Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsHardwareAbstractionLayer
+docker info --format '{{.OSType}}'
+docker compose version
+Get-Command tar.exe
+tar.exe --version
 ```
 
-檢查系統是否為 64-bit。
+第一行應回傳 `linux`，其餘指令應顯示工具位置或版本。封裝會用到 `--options gzip:compression-level=1`，請確認優先找到的是支援此選項的 `tar.exe`，例如 Windows 隨附的 bsdtar。
 
-```powershell
-[Environment]::Is64BitOperatingSystem
-```
+### 開始建置
 
-檢查 RAM。
-
-```powershell
-[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
-```
-
-檢查 virtualization 狀態。
-
-```powershell
-Get-CimInstance Win32_Processor |
-  Select-Object Name, VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions
-```
-
-若 `VirtualizationFirmwareEnabled` 為 `False`，請進 BIOS / UEFI 啟用 Intel VT-x 或 AMD-V。
-
----
-
-## 1.2 安裝 WSL2 必要前置
-
-請使用系統管理員 PowerShell 執行本節指令。
-
-開啟系統管理員 PowerShell。
-
-```powershell
-Start-Process powershell -Verb RunAs
-```
-
-### 方法 A　使用 wsl --install
-
-使用 Microsoft 建議的一行式安裝。
-
-```powershell
-wsl --install
-```
-
-安裝完成後重新開機。
-
-```powershell
-Restart-Computer
-```
-
-重新開機後確認 WSL 狀態。
-
-```powershell
-wsl --status
-```
-
-設定 WSL 預設版本為 2。
-
-```powershell
-wsl --set-default-version 2
-```
-
-更新 WSL。
-
-```powershell
-wsl --update
-```
-
-### 方法 B　手動啟用元件
-
-若企業映像檔、GPO 或 Windows Update 狀態導致 `wsl --install` 無法完成，可改用手動方式啟用 Windows features。
-
-啟用 Windows Subsystem for Linux。
-
-```powershell
-dism.exe /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart
-```
-
-啟用 Virtual Machine Platform。
-
-```powershell
-dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart
-```
-
-重新開機。
-
-```powershell
-Restart-Computer
-```
-
-重新開機後設定 WSL 預設版本為 2。
-
-```powershell
-wsl --set-default-version 2
-```
-
-確認 WSL 狀態。
-
-```powershell
-wsl --status
-```
-
-WSL2 是 Docker Desktop 使用 WSL backend 的必要條件。若 WSL 沒有啟用，Docker Desktop 可能無法啟動 Linux containers。
-
----
-
-## 1.3 安裝 Linux 發行版 建議 Ubuntu
-
-安裝 Ubuntu。
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-第一次啟動 Ubuntu。
-
-```powershell
-wsl -d Ubuntu
-```
-
-第一次啟動時，Ubuntu 會要求建立 Linux 使用者名稱與密碼。這組帳號密碼是 WSL 內部使用，和 Windows 帳號密碼不同。
-
-確認 Ubuntu 使用 WSL 2。
-
-```powershell
-wsl -l -v
-```
-
-預期輸出中，Ubuntu 的 `VERSION` 應為 `2`。
-
-```text
-  NAME      STATE           VERSION
-* Ubuntu    Running         2
-```
-
-若 Ubuntu 是 WSL 1，請轉換成 WSL 2。
-
-```powershell
-wsl --set-version Ubuntu 2
-```
-
----
-
-## 1.4 安裝 Docker Desktop
-
-下載 Docker Desktop 官方安裝程式。
-
-```powershell
-$installer = Join-Path $env:TEMP "Docker Desktop Installer.exe"
-Invoke-WebRequest `
-  -Uri "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe" `
-  -OutFile $installer
-```
-
-執行安裝程式，需要系統管理員權限。
-
-```powershell
-Start-Process -FilePath $installer -Verb RunAs -Wait
-```
-
-安裝精靈中請確認。
-
-- 勾選 `Use WSL 2 instead of Hyper-V` 或等效的 WSL 2 backend 選項。
-- 若安裝程式要求登出、重新開機或啟用 Windows feature，請照指示完成。
-
-完成後重新開機。
-
-```powershell
-Restart-Computer
-```
-
----
-
-## 1.5 啟動與設定 Docker Desktop
-
-啟動 Docker Desktop。
-
-```powershell
-Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
-```
-
-啟動後進入 Docker Desktop UI。
-
-1. `Settings` → `General`
-2. 勾選 `Use WSL 2 based engine`
-3. `Settings` → `Resources` → `WSL Integration`
-4. 啟用 `Ubuntu`
-5. 按 `Apply & Restart`
-
-確認 Docker Desktop 背後的 WSL distributions。
-
-```powershell
-wsl -l -v
-```
-
-常見會看到。
-
-```text
-docker-desktop
-docker-desktop-data
-Ubuntu
-```
-
----
-
-## 1.6 驗證安裝
-
-確認 Docker client / server。
-
-```powershell
-docker version
-```
-
-確認 Docker daemon 可執行 container。
-
-```powershell
-docker run hello-world
-```
-
-確認 WSL distribution 版本。
-
-```powershell
-wsl -l -v
-```
-
-預期結果。
-
-- `docker version` 能看到 Client 與 Server。
-- `docker run hello-world` 顯示成功訊息。
-- `wsl -l -v` 中 Ubuntu 的 `VERSION` 為 `2`。
-
----
-
-## 1.7 常見問題排除
-
-### 問題 1 Docker Desktop 安裝失敗 權限錯誤
-
-可能錯誤。
-
-```text
-C:\ProgramData\DockerDesktop ownership
-Access denied
-```
-
-請使用系統管理員 PowerShell 修復 ownership 與 ACL。
-
-```powershell
-takeown /f "C:\ProgramData\DockerDesktop" /r /d y
-```
-
-```powershell
-icacls "C:\ProgramData\DockerDesktop" /grant Administrators:F /t
-```
-
-修復後重新執行 Docker Desktop installer。
-
-```powershell
-Start-Process -FilePath $installer -Verb RunAs -Wait
-```
-
-### 問題 2 WSL 沒有啟用
-
-症狀。
-
-```text
-WSL 2 installation is incomplete
-The Windows Subsystem for Linux optional component is not enabled
-```
-
-解法。
-
-```powershell
-wsl --install
-```
-
-重新開機。
-
-```powershell
-Restart-Computer
-```
-
-### 問題 3 WSL version 不是 2
-
-確認目前版本。
-
-```powershell
-wsl -l -v
-```
-
-設定新發行版預設為 WSL 2。
-
-```powershell
-wsl --set-default-version 2
-```
-
-將既有 Ubuntu 轉成 WSL 2。
-
-```powershell
-wsl --set-version Ubuntu 2
-```
-
-### 問題 4 docker command 無法使用
-
-症狀。
-
-```text
-docker: The term 'docker' is not recognized
-Cannot connect to the Docker daemon
-```
-
-確認 Docker Desktop 是否啟動。
-
-```powershell
-Get-Process "Docker Desktop" -ErrorAction SilentlyContinue
-```
-
-若未啟動。
-
-```powershell
-Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
-```
-
-確認 Docker daemon。
-
-```powershell
-docker info
-```
-
-若使用 WSL 內部執行 docker，請確認 WSL integration 已啟用。
-
-```powershell
-wsl -l -v
-```
-
-然後到 Docker Desktop。
-
-```text
-Settings -> Resources -> WSL Integration -> Enable Ubuntu
-```
-
-### 問題 5 docker pull 失敗
-
-企業環境常見原因。
-
-- Proxy 未設定。
-- Firewall 阻擋 Docker registry。
-- SSL inspection 造成憑證問題。
-
-測試 registry 連線。
-
-```powershell
-Test-NetConnection registry-1.docker.io -Port 443
-```
-
-測試 Microsoft Container Registry。
-
-```powershell
-Test-NetConnection mcr.microsoft.com -Port 443
-```
-
-測試 pull。
-
-```powershell
-docker pull hello-world
-```
-
-若企業需要 proxy，請到 Docker Desktop。
-
-```text
-Settings -> Resources -> Proxies
-```
-
-設定後重新啟動 Docker Desktop。
-
-```powershell
-wsl --shutdown
-Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
-```
-
----
-
-## 1.8 企業環境注意事項
-
-- Docker Desktop 商業使用需符合 Docker 授權條款。大型企業或高營收組織通常需要付費訂閱。
-- Docker Desktop 不支援 Windows Server。Windows Server 應使用對應的 container runtime 與 Microsoft 文件流程。
-- Proxy / Firewall / SSL inspection 可能影響 `docker pull`。
-- 建議 IT 確認 `mcr.microsoft.com`、Translator 資源端點及模型下載端點可連線。`hello-world` 步驟另需 Docker Hub。
-- 若企業採用 EDR / DLP / AppLocker，需確認 Docker Desktop、WSL、Hyper-V 相關元件未被阻擋。
-- 建議統一 Docker Desktop 版本，避免不同工程師產出內容不一致。
-
----
-
-## 1.9 最終確認 checklist
-
-- [ ] Windows 11 64-bit。
-- [ ] BIOS / UEFI virtualization 已啟用。
-- [ ] WSL2 已啟用。
-- [ ] 使用 Ubuntu 整合時，請先安裝 Ubuntu。
-- [ ] Ubuntu 的 WSL `VERSION` 為 `2`。
-- [ ] Docker Desktop 已安裝。
-- [ ] Docker Desktop 已啟動。
-- [ ] Docker Desktop 已啟用 WSL 2 based engine。
-- [ ] Docker Desktop 已啟用 Ubuntu WSL Integration。
-- [ ] `docker version` OK。
-- [ ] `docker compose version` 可顯示版本。若網路允許，可選擇執行 `docker run hello-world`。
-
----
-
-# 2. 執行 build-offline-package.ps1
-
-## 2.1 第一次建置
-
-使用 Windows PowerShell 5.1 或 PowerShell 7，啟動 Docker Desktop 並切換至 Linux 容器，確認 `docker compose` 和 `tar.exe` 可用。建議使用路徑短、權限受限的本機磁碟目錄。請勿將模型、授權或建置目錄放在 Git 或雲端同步資料夾。
-
-如果手上已有 Build ID，請直接看[第 2.3 節](#23-接續建置)。本節的新建置範例都會連線，請擇一執行。
-
-1. 在 Azure 入口網站開啟已獲准使用離線容器、且已設定相應承諾用量方案的 Translator 資源。從「金鑰與端點」取得資源金鑰與 HTTPS 端點。詳見 [Microsoft 離線容器設定](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/disconnected-containers)。
-2. 在放有 `build-offline-package.ps1` 的目錄開啟 PowerShell。範例使用 `D:\TranslatorBuild`，請依本機環境調整。
-3. 在語言選單按 Enter 接受預設值，或輸入以逗號分隔的編號或語言代碼。接著依提示輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`，再輸入 `TRANSLATOR_KEY`。金鑰不會顯示在畫面上。請記下本次 Build ID。
-
-**下載映像檔、模型與授權**
+在腳本目錄執行下列指令。**這條指令每次都會建立新的 Build ID**。已有同一批次的下載資料時，請改看[接續建置](#接續建置)。
 
 ```powershell
 .\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild
 ```
 
-**使用本機已有的映像檔，仍下載模型與授權**
+1. 在 `Languages` 提示按 Enter，選擇英文與繁體中文，或依[語言選單](#選擇語言)輸入其他組合。
+2. 輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`。端點檢查通過代表可以連線，金鑰會在下載時使用。
+3. 輸入 `TRANSLATOR_KEY`。畫面不會回顯金鑰。記下畫面上的 Build ID，以便查找日誌或接續建置。
+4. 等到畫面出現 `READY`，依 `Package` 和 `Checksums` 顯示的路徑[準備交付](#交付套件)。若出現 `ERROR`，先看[疑難排解](#疑難排解)。
+
+若目前的 PowerShell 工作目錄就是預定的建置根目錄，也可直接執行 `.\build-offline-package.ps1`。腳本會在該目錄建立 `.translator-v2` 和 `archive`。
+
+### 選擇語言
+
+[Translator 離線容器](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run)要求包含英文 `en`。腳本會自動加入英文並合併重複代碼。請至少選擇一種英文以外的語言。
+
+| 編號 | 語言 | 代碼 | 編號 | 語言 | 代碼 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 繁體中文 | `zh-Hant` | 6 | 德文 | `de` |
+| 2 | 簡體中文 | `zh-Hans` | 7 | 西班牙文 | `es` |
+| 3 | 日文 | `ja` | 8 | 越南文 | `vi` |
+| 4 | 韓文 | `ko` | 9 | 泰文 | `th` |
+| 5 | 法文 | `fr` | 10 | 印尼文 | `id` |
+
+在互動選單輸入 `1,3,4` 或 `zh-Hant,ja,ko`，都會建置英文、繁中、日文和韓文。若想跳過選單，可在開始建置時使用下列指令取代前面的建置指令。
+
+```powershell
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -Languages 'zh-Hant,ja,ko'
+```
+
+`-Languages` 只接受語言代碼，編號限互動選單使用。中文請指定 `zh-Hant` 或 `zh-Hans`，單寫 `zh` 會被拒絕。選單以外的代碼也能輸入，實際可用性取決於容器及模型。腳本會驗證每種語言與英文之間的雙向翻譯。
+
+### 使用本機映像
+
+若建置機已經有指定的 Microsoft Container Registry（MCR）來源標籤，可以省略拉取映像的步驟。先確認下列查詢成功。
+
+```powershell
+docker image inspect --format '{{.Id}}' mcr.microsoft.com/azure-cognitive-services/translator/text-translation:latest
+```
 
 ```powershell
 .\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -UseLocalImage -ImageTag latest
 ```
 
-第二個範例會查找本機的 `mcr.microsoft.com/azure-cognitive-services/translator/text-translation:latest`，找不到就停止。若只有先前建置的映像 TAR 和完整模型，請使用 `-RecoverLocal`。
+這仍會建立新批次，並向 Azure 下載模型和授權。若使用其他標籤，請同步修改兩處的 `latest`。只有 `translator-offline:<標籤>` 或映像 TAR 無法滿足 `-UseLocalImage` 的查找條件。
 
-### 選擇下載語言
+## 接續建置
 
-[Microsoft 的離線容器設定](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run) 要求清單包含英文 `en`。腳本會自動加入英文、合併重複代碼，並要求至少選擇一種其他語言。選單提供以下捷徑。
+適用於下載完成後程序中斷、出現 `Model download failed (other)`、封裝失敗，或需要重新驗證同一批次的情況。接續時會沿用原始語言清單，不要求金鑰，不呼叫 Azure，也不執行 `docker pull`。若要變更語言或取得新的授權，請[建立新批次](#開始建置)。
 
-| 編號 | 語言 | 編號 | 語言 |
-| --- | --- | --- | --- |
-| 1 | 繁體中文 `zh-Hant` | 6 | 德文 `de` |
-| 2 | 簡體中文 `zh-Hans` | 7 | 西班牙文 `es` |
-| 3 | 日文 `ja` | 8 | 越南文 `vi` |
-| 4 | 韓文 `ko` | 9 | 泰文 `th` |
-| 5 | 法文 `fr` | 10 | 印尼文 `id` |
+### 確認資料是否齊全
 
-可輸入 `1,3,4` 或 `zh-Hant,ja,ko`。若只要英文、日文與法文，可直接執行下列指令。
+`-BuildRoot` 指向包含 `.translator-v2` 的上一層目錄。以下以 `D:\TranslatorBuild` 為例。請先確認**同一個 Build ID** 的原始資料仍在。
 
-```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -Languages 'ja,fr'
+```text
+D:\TranslatorBuild\
+├─ .translator-v2\
+│  ├─ <Build ID>\                          原始建置資料
+│  │  ├─ build.json
+│  │  ├─ image.json
+│  │  └─ package\
+│  │     ├─ archive\
+│  │     │  └─ oci-azure-translator-text-translation.tar
+│  │     └─ azure-ai-translator\
+│  │        ├─ models\
+│  │        │  ├─ Config\                   環境設定與 JSON 路由
+│  │        │  └─ <各模型目錄>\             加密模型及 manifest
+│  │        └─ license\
+│  │           └─ license.dat
+│  └─ local-<Build ID>\                     驗證副本，由腳本建立
+│     └─ models.json                        離線實測通過後建立
+└─ archive\                                 成品、校驗檔與日誌
 ```
 
-腳本接受語言代碼，也會檢查格式。實際支援的語言取決於 Translator 容器版本與可用模型。增加語言會增加所需頻寬、儲存空間及記憶體。若已同時傳入 `-Endpoint` 和 `-TranslatorKey` 且未指定語言，腳本沿用預設值，不會在自動化流程中插入選單。
+- 只有 `local-<Build ID>`、映像 TAR 或零散的模型檔，無法取代原始工作目錄。若只持有交付壓縮檔和校驗檔，請直接部署。
+- 缺少 `models.json` 時，腳本可以從完整的原始資料重建檢查點。若已有檢查點，腳本會核對檔案雜湊。請保留現有檔案。
+- Docker 中的映像已移除時，腳本會驗證本機 TAR 的 SHA-256 和標籤，再用 `docker load` 還原並核對 Image ID。
 
-## 2.2 參數與預設值
+### 指定原始批次
 
-不帶參數或只指定 `-BuildRoot` 時，腳本會建立新的 Build ID 並開始建置。若要接續舊建置，請擇一使用 `-RecoverLocal` 或 `-Resume`。使用 `Get-Help .\build-offline-package.ps1 -Detailed` 可查看範例，不會啟動建置。
-
-| 參數 | 預設值 | 用途 |
-| --- | --- | --- |
-| `-BuildRoot` | 目前 PowerShell 目錄 | 本機建置根目錄。同一根目錄一次只允許一個建置程序。 |
-| `-RecoverLocal` | 未指定 | 以 Build ID 驗證既有下載並接續封裝。無須端點或金鑰。 |
-| `-Resume` | 未指定 | 本版與 `-RecoverLocal` 相同。請勿用舊版腳本執行此指令。 |
-| `-MinFreeGB` | `10` | 執行前要求的最低可用 GiB。另有封裝空間檢查。 |
-| `-ReadyTimeoutSeconds` | `300` | 等待驗證容器的 `/ready`，可設 30 至 3600 秒。 |
-
-下列參數只適用於新建置。
-
-| 參數 | 預設值 | 用途 |
-| --- | --- | --- |
-| `-Languages` | 互動選單，預設 `en,zh-Hant` | 可傳入逗號分隔的字串或 PowerShell 字串陣列。不能用於接續舊建置。 |
-| `-ImageTag` | `latest` | MCR 來源標籤。建置時記錄 Image ID，接續時固定使用該 ID。 |
-| `-UseLocalImage` | 關閉 | 跳過 `docker pull`，仍須下載模型與授權。建置成功後保留自備的 MCR 來源標籤。 |
-| `-MaxAttempts` | `3` | 僅控制拉取映像檔的總嘗試次數，包含第一次，可設 1 至 8。 |
-| `-RetryDelaySeconds` | `60` | 拉取映像檔遇到暫時性錯誤時，首次重試前的等待秒數，之後每次加倍。 |
-| `-DownloadWatchdogMinutes` | `90` | 模型下載期間等待 Compose 程序的上限，可設 65 至 1440 分鐘。無法延長服務本身的時限。 |
-| `-Endpoint` | 互動輸入 | Translator 資源的 HTTPS 端點。 |
-| `-TranslatorKey` | 互動輸入 | 僅接受 `SecureString`。自動化時請從受信任的密碼保存機制取得，避免將明文金鑰寫入指令。 |
-
-## 2.3 接續建置
-
-先確認使用 v2.0.2 的 `build-offline-package.ps1`。沿用原本的 `-BuildRoot`，將範例中的 Build ID 換成實際目錄名稱。請指定含有 `.translator-v2` 的上一層目錄。
+先在腳本目錄設定根目錄並列出可用的 Build ID。
 
 ```powershell
 $root = 'D:\TranslatorBuild'
@@ -546,89 +124,104 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
     Select-Object Name, LastWriteTime
 ```
 
+在同一個 PowerShell 視窗執行下列指令，把範例 ID 換成上方列出的目錄名稱，省略 `local-` 前綴。
+
 ```powershell
 .\build-offline-package.ps1 -BuildRoot $root -RecoverLocal 20260508_150000_1a2b3c4d
 ```
 
-本機接續讀取 `build.json` 的語言清單，不會再顯示選單。尚未記錄語言清單的舊版建置沿用 `en,zh-Hant`。若要改變語言組合，請建立新批次。
+`-Resume` 與 `-RecoverLocal` 的行為相同，擇一使用即可。兩者都會重新啟動隔離容器實測。接續只使用已寫入磁碟的完整檔案，無法續傳下載到一半的模型。缺件或雜湊不符時會停止，請先找回同批次的原始檔案。
 
-v2.0.2 可接續 v2.0.0、v2.0.1-local、v2.0.1 和 v2.0.2 的工作目錄。無法沿用 v1 的部分下載。請勿將 `local-` 前綴放入 Build ID。腳本不會呼叫 Azure 端點、執行 `docker pull`、下載模型或更新授權。
+## 建置參數
 
-| 手上的資料 | 本機接續時的處理 |
-| --- | --- |
-| Image TAR、`image.json` 都在，但 Docker 快取已移除 | 先核對 SHA-256 和 TAR 標籤，再以 `docker load` 載入本機 TAR，確認 Image ID。 |
-| STEP 3 回傳 255，尚無 `models.json` | 從 `models/Config` 讀取唯一的環境設定和 JSON 路由，檢查選定語言的模型、manifest 與 `license.dat`。全部通過離線實測後建立檢查點。 |
-| 已有 `models.json` | 核對原有檔案雜湊，重新測試離線服務。已存在的套件只核對校驗檔，不覆寫。 |
-| 只有 Image、模型未下載完、授權失效或設定無法判定 | 停止並保留資料。先找回同一次建置的完整檔案。若要重新下載，直接執行腳本建立新批次。 |
+執行 `Get-Help .\build-offline-package.ps1 -Detailed` 可查看指令範例。
 
-本機接續只能使用已落盤的完整檔案，不支援從網路續傳某個未完成模型的剩餘位元組。下載量或退出碼都不足以證明模型可用。
+| 共用參數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `-BuildRoot` | 目前 PowerShell 目錄 | 本機磁碟上的建置根目錄。同一根目錄同時只允許一個程序建置。 |
+| `-RecoverLocal` | 未指定 | 指定原始 Build ID，使用本機資料驗證與封裝。 |
+| `-Resume` | 未指定 | 另一種指定本機接續的方式，不能與 `-RecoverLocal` 同時使用。 |
+| `-MinFreeGB` | `10` | 初始可用空間下限，單位 GiB，可設 1 至 65,536。封裝前另檢查空間。 |
+| `-ReadyTimeoutSeconds` | `300` | 等待隔離容器的 `/ready`，可設 30 至 3,600 秒。 |
 
-## 2.4 建置與驗證流程
+| 僅限新建置的參數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `-Languages` | 選單預設 `en,zh-Hant` | 以逗號分隔的語言代碼或 PowerShell 字串陣列。 |
+| `-ImageTag` | `latest` | MCR 來源標籤。建置時固定 Image ID。 |
+| `-UseLocalImage` | 關閉 | 使用本機 MCR 標籤並保留該來源標籤。 |
+| `-MaxAttempts` | `3` | 拉取映像的總嘗試次數，包含第一次，可設 1 至 8。 |
+| `-RetryDelaySeconds` | `60` | 拉取映像遇暫時性錯誤的首次重試間隔，可設 1 至 900 秒。之後加倍，並採用較長的 `Retry-After`。間隔超過一小時時停止重試。 |
+| `-DownloadWatchdogMinutes` | `90` | 等待模型下載程序的上限，可設 65 至 1,440 分鐘。無法延長服務端的時限。 |
+| `-Endpoint` | 互動輸入 | Translator 資源的 HTTPS 端點，不含帳密、查詢參數或片段。 |
+| `-TranslatorKey` | 互動輸入 | 接受 `SecureString`。自動化時請從受信任的密碼保存機制取得。 |
 
-全新建置先檢查端點、固定映像版本並下載模型及授權。端點回應只代表可連線，尚未證實金鑰有效。兩種建置方式共用以下驗證流程。
+若同時提供 `-Endpoint` 和 `-TranslatorKey` 且省略 `-Languages`，腳本會直接使用 `en,zh-Hant`。映像拉取可重試，模型和授權只會嘗試下載一次。
 
-| 步驟 | 檢查與處理 |
-| --- | --- |
-| 1　環境 | 檢查 Docker、Compose、tar 與磁碟空間。新建置另檢查端點。 |
-| 2　映像檔 | 驗證 `image.json` 記錄的 SHA-256、TAR 的 `manifest.json`、`translator-offline:<Image ID 前 12 碼>` 標籤與本機 Image ID。 |
-| 3　模型與授權 | 下載選定語言的模型與授權，或在接續時沿用原始資料。 |
-| 4　檔案驗證 | 解析環境設定中的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，接受模型清單尾端的逗號。依選定語言驗證加密模型、對應 manifest、雙向 JSON 路由與授權。原檔留在原位。 |
-| 5　離線實測 | 使用 `network_mode: none`、`--pull never`、`DOWNLOADLICENSE=false`，唯讀掛載模型與授權，不提供金鑰或計費端點。容器就緒後讀取授權到期時間。透過 `docker exec` 在容器內呼叫 `/ready`，逐一測試英文與各選定語言的雙向 `/translate`。包含繁中時，另測試漢字與拼音雙向 `/transliterate`。通過後才建立本機 `models.json`。 |
-| 6　封裝 | 建立暫存壓縮檔，完整解壓，比對檔案清單和每個檔案的 SHA-256，發布後再讀取成品並核對校驗檔。驗證成功後才清理建置映像。 |
+## 判讀建置結果
 
-腳本不執行下載的環境檔，也不跟隨 `Config/current` 或 `Config/current.env` 連結。它會在驗證副本中，以同目錄下的 UUID 普通檔案建立兩份可跨平台使用的副本。驗證期間不開放主機連接埠。交付後請在目標主機依第 3 或第 5 章驗收。
-
-### 查看進度與授權
-
-一般互動式 PowerShell 主控台會以色塊標示每一步，執行中的資料在同一行更新。底下是畫面示意。主控台太窄或輸出重新導向時，改用精簡文字。詳細時間戳、診斷資料和 API 結果保留在 `archive\log-local-<Build ID>.log`。
+一般 PowerShell 主控台會用色塊標示狀態，進行中的數據在同一行更新。視窗較窄或輸出重新導向時會改用精簡文字。以下為選擇英文與繁中的畫面示意，時間、數值和檔名依實際結果而定。
 
 ```text
+[BUILD] Translator Offline Package  |  New build
+        20260508_150000_1a2b3c4d
 [LANG ] en, zh-Hant
-[OK   ] 1/6  Environment       00:00:05  Docker, Compose, tar
-[OK   ] 2/6  Image & TAR       00:00:32  translator-offline:<tag>
+[OK   ] 1/6  Environment        00:00:05  Docker, Compose, tar
+[OK   ] 2/6  Image & TAR        00:00:32  translator-offline:<tag>
 [RUN  ] 3/6 Models 00:02:07  RX 400.0 MiB  3.15 MiB/s  0 files saved
+[OK   ] 3/6  Models             00:17:05  4 files found
+[OK   ] 4/6  File validation    00:00:48  4 models, config, license
+[LIC  ] Expires <授權到期時間>
+[OK   ] 5/6  Offline service    00:00:40  5 checks passed, container removed
+[OK   ] 6/6  Package            00:02:10  SHA-256 verified
+[CLEAN] Removed Docker image translator-offline:<tag>
+[READY] Package verified in 00:21:20
+  Package    D:\TranslatorBuild\archive\package-azure-ai-translator-container-20260508_150000_1a2b3c4d.tar.gz
+  Checksums  D:\TranslatorBuild\archive\SHA256SUMS.txt
+  SHA-256    <雜湊值>
+  Log        D:\TranslatorBuild\archive\log-local-20260508_150000_1a2b3c4d.log
 ```
 
-- `RX` 是下載容器非回送網卡累計接收的流量，包含協定開銷。速率依相鄰兩次取樣計算，約每 4 至 5 秒更新。容器未提供模型總量，因此不顯示推估百分比或剩餘時間。
-- `files saved` 計算已在磁碟上出現的非空 `.tgz.encrypted` 檔案，完整性會在後續驗證。即使首個模型還在接收，仍能看到網路活動。若無法讀取計數器，畫面顯示 `RX unavailable`、檔案數及耗時，下載繼續進行。
-- `CHECK` 表示下載容器回傳未分類的 255，腳本將繼續驗證。請以最終的 `READY` 或 `ERROR` 判斷結果。
-- `LIC` 顯示隔離容器啟動日誌回報的授權到期時間。日期統一顯示為 `yyyy-MM-dd HH:mm:ss`。原文未標明時區時不換算。若無可辨識的到期日，顯示 `Expiry unavailable`，不會根據檔案日期推算或重新下載授權。
+### 六個步驟的驗證項目
 
-### 建置後的 Docker Image
-
-STEP 5 結束時，腳本會用 [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) 移除測試容器。**映像會保留到 STEP 6 通過為止。** 若使用 `-RecoverLocal` 或 `-Resume` 且交付套件已存在，腳本會先完成離線實測，核對既有套件的 SHA-256，再執行相同的清理流程。
-
-1. 檢查是否有執行中或已停止的容器仍引用此映像或其衍生映像。若有，保留映像。
-2. 核對完整 Image ID，再移除 `translator-offline:<Image ID 前 12 碼>` 建置標籤。若該批次曾由腳本執行 `docker pull`，也會核對並移除同一個映像的 MCR 來源標籤。若 `latest` 等來源標籤已指向其他版本，腳本會略過它。
-3. 保留 `-UseLocalImage` 指定的自備來源標籤及其他無關標籤。接續舊版工作目錄時，若無法確認來源是否由腳本下載，只處理建置標籤。腳本使用 [`docker image rm --no-prune`](https://docs.docker.com/reference/cli/docker/image/rm/)，不強制刪除或執行全域清理。
-
-| 畫面狀態 | 意義 |
+| 步驟 | 處理方式 |
 | --- | --- |
-| `CLEAN` | 已確認該 Image ID 不在 Docker 的本機映像清單中。 |
-| `KEEP` | 仍有容器或其他標籤引用此映像，因此 Docker 保留了映像。 |
-| `WARN` | 無法安全清理或確認結果。可查看本次 Log，套件仍已通過驗證，結束碼為 `0`。 |
+| 1 環境 | Docker 能執行 Linux 容器，Compose、tar 與磁碟空間符合需求。新建置另檢查端點。 |
+| 2 映像與 TAR | 檢查 TAR 的 SHA-256、`manifest.json`、`translator-offline:<Image ID 前 12 碼>` 標籤和本機 Image ID。 |
+| 3 模型與授權 | 新建置下載所選語言的模型及授權。`LOCAL` 表示沿用本機資料。`CHECK` 表示下載程序回傳未分類的 255，接下來必須通過檔案及服務驗證。 |
+| 4 檔案驗證 | 比對模型清單、加密檔、manifest、雙向路由和 `license.dat`。在驗證副本中依據 Config 內的 UUID 檔案建立 `current` 及 `current.env`，保留原檔。 |
+| 5 離線實測 | 啟動暫時容器，停用網路、映像拉取和授權下載，唯讀掛載模型與授權。從容器內檢查 `/ready`，逐一測試英文與各語言的雙向翻譯。選擇繁中時另測試漢字與拼音雙向轉寫。測試後移除容器。 |
+| 6 封裝 | 新套件會完整解壓，逐檔比對清單和 SHA-256，再核對發布的壓縮檔與校驗檔。若同批次套件已存在，則核對套件與校驗檔，不覆寫。 |
 
-自動清理只影響建置機的 Docker 映像。之後接續同一批次時，腳本可從已驗證的本機 TAR 以 `docker load` 還原建置標籤，不需要重抓映像。若要用 `-UseLocalImage` 開始另一批次，請先確認指定的 MCR 來源標籤仍在本機。
+- **`RX` 持續增加但仍顯示 `0 files saved`** 表示容器正在接收資料，第一個非空的 `.tgz.encrypted` 檔案尚未出現。`RX` 包含通訊開銷，速率約每 4 至 5 秒更新。容器未提供總下載量，因此不估算百分比。`RX unavailable` 表示暫時讀不到計數器。
+- **`READY` 且結束碼為 `0`** 表示套件通過驗證。建置機不會留下常駐翻譯服務。部署後仍要在目標主機驗收。
+- **`FAIL` 或 `ERROR`** 表示建置未完成。請保留 Build ID 和 `Log` 指向的日誌。下載程序結束後，可在原始批次目錄的 `download-status.json` 查看下載結束碼和錯誤分類。
 
-## 2.5 輸出與保護
+### 建置後的映像清理
 
-以本次記錄中的 `Package` 和 `Checksum file` 路徑為準。第一份校驗檔通常為 `SHA256SUMS.txt`。若該檔屬於另一批次，腳本會建立 `SHA256SUMS-<Build ID>.txt`，保留舊檔。
+離線實測和套件驗證都成功後，腳本會自動清理**建置機**上的 Docker 映像。任一步驟失敗都會保留映像。磁碟上的映像 TAR、模型、授權、驗證副本和交付套件都會保留。
 
-```text
-D:\TranslatorBuild\
-  archive\
-    package-azure-ai-translator-container-<Build ID>.tar.gz
-    SHA256SUMS.txt 或 SHA256SUMS-<Build ID>.txt
-    log-local-<Build ID>.log
-  .translator-v2\
-    builder.lock
-    <Build ID>\           原始建置資料
-    local-<Build ID>\     驗證副本、models.json 與解壓查驗目錄
-```
+| 狀態 | 如何判讀 |
+| --- | --- |
+| `CLEAN` | 已確認該 Image ID 不在本機 Docker 映像清單中。 |
+| `KEEP` | 執行中或已停止的容器仍引用映像或其衍生映像，或另有標籤保留了映像。 |
+| `WARN` | 無法安全完成清理或確認結果。套件仍已驗證成功，請查閱日誌了解原因。 |
 
-**交付時只複製同一批次的壓縮檔和校驗檔。** 若使用帶 Build ID 的校驗檔，請將它複製到獨立的交付目錄，將交付副本命名為 `SHA256SUMS.txt`，供第 3 章及第 5 章的指令使用。請勿覆蓋建置端其他批次的校驗檔。
+腳本先比對完整 Image ID，再使用 [`docker image rm --no-prune`](https://docs.docker.com/reference/cli/docker/image/rm/) 移除建置標籤，不會強制刪除或全域清理。若原批次記錄顯示曾執行 `docker pull`，即使當時已有快取，也會嘗試移除仍指向同一 Image ID 的 MCR 來源標籤。使用 `-UseLocalImage` 時保留自備來源標籤。已指向其他映像、來源不明的 MCR 標籤及其他無關標籤都會保留。
 
-解壓後的交付內容如下。
+## 交付套件
+
+先建立一個空的交付目錄。依 `READY` 下方顯示的路徑，只複製同一批次的兩個檔案。
+
+| 畫面欄位 | 交付檔名 | 用途 |
+| --- | --- | --- |
+| `Package` | `package-azure-ai-translator-container-<Build ID>.tar.gz` | 映像、模型、授權及部署設定。保持原檔名。 |
+| `Checksums` | `SHA256SUMS.txt` | 離線主機用來核對檔名及 SHA-256。 |
+
+當建置根目錄的 `archive` 已有其他批次的校驗檔時，腳本可能輸出 `SHA256SUMS-<Build ID>.txt`。請只將**交付副本**改名為 `SHA256SUMS.txt`，保留建置端的原檔。另將 Build ID、`LANG` 語言清單、`LIC` 到期資訊和 `SHA-256` 值告知部署人員，方便驗收。
+
+套件含授權，請使用受信任的傳輸媒體並限制檔案存取。若壓縮檔及校驗檔可能同時遭竄改，請透過另一個可信管道向建置人員核對雜湊值。不要交付 API 金鑰、工作目錄或原始日誌，也不要將它們提交到 Git。
+
+解壓後，應直接看到下列內容。後文將這一層稱為「版本目錄」。
 
 ```text
 archive/oci-azure-translator-text-translation.tar
@@ -638,30 +231,34 @@ azure-ai-translator/license/
 compose_config/dotnet_translate/TranslateFiles/
 ```
 
-- 套件內含授權。請限制建置目錄和套件的存取權限，勿將模型、授權、金鑰或日誌提交至 Git。
-- 腳本不建立或覆寫 Compose 的 `.env`。新建置只在啟動下載時透過子程序環境傳入金鑰。具有 Docker 管理權限的人員可能在下載容器存在時看見金鑰。
-- 全新建置將下載結束碼、錯誤分類和幾個狀態欄位記在 `<Build ID>\download-status.json`，不保存原始 Docker 輸出。v2.0.0 的下載日誌仍在原本的 `archive\log-download-models_<Build ID>.log`。
-- 成功後保留磁碟上的原始下載、驗證副本及解壓副本。請以主控台的 `READY`、日誌中的 `SUCCESS` 和結束碼 `0` 確認成功。Docker 映像的清理結果會另外顯示。
+## 授權與使用量紀錄
 
-## 2.6 疑難排解
+- **建置時**，`LIC` 來自隔離容器的啟動日誌。日期以 `yyyy-MM-dd HH:mm:ss` 顯示，來源有時區時會保留。`time zone not reported` 表示來源未標明時區。`Expiry unavailable` 表示未能從日誌辨識日期，無法據此判斷是否過期。腳本不會用檔案日期推算效期或自行比較剩餘天數。
+- **部署後**，可在主機查詢容器最近一次啟動的授權訊息。若查不到，請核對該批次的建置日誌及 Azure 資源資訊。
+- **到期前**，確認 Azure 資源的離線授權資格與方案，使用需要的語言重新建置，確認新的效期，再依[更新與回復](#更新與回復)部署。`-RecoverLocal` 會沿用既有授權。
+- **保留使用量紀錄**。Compose 將 `Mounts:Output` 指向容器的 `/logs`，對應主機的 `azure-ai-translator/logs/`。請確保容器可寫入，並在移除舊版目錄前依組織規範保存紀錄。詳見 [Microsoft 離線容器使用量說明](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run)。
 
-| 現象 | 建議處理 |
-| --- | --- |
-| `Model download failed (other)`、`exit 255` | 先確認模型、設定及授權是否已寫入。v2.0.2 遇到未分類的 255 會繼續驗證，必須通過完整檢查及離線實測。v2.0.0 留下的檔案可依第 2.3 節接續。 |
-| `current`、`current.env` 在 Windows 顯示 0 bytes | 可能是 Linux 符號連結。保留原狀，確認 Config 目錄內的兩個 UUID 檔案都在，不要自行建立空白檔。 |
-| `context deadline exceeded` | [Microsoft 容器 FAQ](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/container-faq) 說明模型下載的一小時限制。請檢查網路與頻寬。單憑退出碼 255 無法判定逾時。 |
-| `exit 124` | 檢查 Docker、網路與外層 `-DownloadWatchdogMinutes`。超過該等待時間時腳本會停止本次下載。 |
-| 暫時性網路問題、HTTP 429 | 只有拉取映像檔會依設定重試。模型與授權不會自動重新下載。 |
-| 401、403、`authorization` | 檢查資源金鑰、端點、資源類型及離線容器使用資格。已辨識的授權錯誤不會因結束碼為 255 而略過。 |
-| 磁碟空間不足 | `-MinFreeGB` 只是啟動門檻。新建置請為來源、驗證副本、壓縮檔與解壓副本預留約四份資料的空間。封裝前另檢查可用空間是否達驗證副本大小的 2.05 倍加 256 MiB。Docker Desktop 的虛擬磁碟也需有空間。 |
-| `Isolated readiness timed out` | 檢查 Docker 記憶體、模型、授權效期和映像內的 Bash、timeout、base64、cat。若模型載入較慢，可在接續時增加 `-ReadyTimeoutSeconds`。 |
-| `Cleanup failed` 或主機異常關機 | 用 `docker compose ls -a` 和 `docker ps -a` 確認 `tr<Build ID>-dl` 或本次測試專案的狀態。接續不會主動清除舊專案。若金鑰已暴露，請依組織程序輪替。 |
+**Windows PowerShell**
 
-## 2.7 自訂詞彙表與網路
+```powershell
+docker logs azure-ai-translator 2>&1 | Select-String 'Valid license file found|This license will expire after' | Select-Object -Last 2
+```
 
-部署端在解壓根目錄執行 Compose，保留 `--project-directory .`。自訂詞彙表目錄為 `compose_config/dotnet_translate/TranslateFiles/`，掛載至 `/user/local/customhotfix`。本版預設 `HotfixReloadEnabled: "false"`。若要啟用熱載入，先準備相容的自訂詞彙檔與 `version.json`，再修改部署端的 Compose 設定並重新啟動服務。
+**Linux Bash**
 
-部署時使用 Compose 預設網路，主機連接埠對應為 `5000:5000`。若需加入既有網路，例如 `meebot`，先用 `docker network ls` 確認網路存在，再於解壓後的 Compose 修改下列兩處，保留其他服務設定。
+```bash
+docker logs azure-ai-translator 2>&1 | grep -Ei 'Valid license file found|This license will expire after' | tail -n 2
+```
+
+## 啟動前的部署設定
+
+先閱讀這一節，再依作業系統執行部署步驟。**解壓後、第一次啟動容器前**，編輯版本目錄內的 `archive/run-disconnected-container-docker-compose.yaml`。保留原始交付壓縮檔及校驗檔。
+
+### 連接埠與網路
+
+- 只供本機呼叫時，將 `ports` 下的 `"5000:5000"` 改成 `"127.0.0.1:5000:5000"`。若本機 5000 已被占用，可改成 `"127.0.0.1:5001:5000"`，並同步調整驗收網址。
+- 需要提供內網服務時，指定適當的主機 IP 並限制防火牆允許的來源。`5000:5000` 在 Docker 預設設定下會發布到所有主機介面。詳見 [Docker 連接埠發布說明](https://docs.docker.com/engine/network/port-publishing/)。
+- Compose 預設建立專案網路。若要使用既有的外部網路，先執行 `docker network ls` 確認名稱。以下以 `meebot` 為例，將 `networks` 設定合併到原檔的對應層級，保留現有的服務內容。
 
 ```yaml
 networks:
@@ -673,35 +270,36 @@ services:
       - meebot
 ```
 
----
+### 自訂詞彙表
 
-# 3. Windows 離線執行下載好的 Docker image
+把相容的詞彙檔放入 `compose_config/dotnet_translate/TranslateFiles/`，容器內對應 `/user/local/customhotfix`。`HotfixReloadEnabled` 預設為 `"false"`。若需熱載入，先依容器所需格式備妥詞彙檔和 `version.json`，再將設定改為 `"true"` 並重新套用 Compose。驗收時請加測一個能辨識自訂詞彙的句子。
 
-本章使用 PowerShell。在離線主機啟動 Docker Desktop，切換到 Linux 容器模式，確認 `docker version` 可連到伺服器，且 `docker compose version`、`tar.exe` 可用。離線端不需要輸入 Translator API 金鑰。
+### 執行 Compose 的位置
 
-## 3.1 將套件帶到離線機器
+所有部署指令都從版本目錄執行，保留 [`--project-directory .`](https://docs.docker.com/reference/cli/docker/compose/)。若進入 `archive` 才執行，相對路徑可能指向空目錄。部署時使用 `--pull never`，映像必須先從同一套件的 TAR 載入。預設容器名稱為 `azure-ai-translator`，同一主機切換版本時請依[更新與回復](#更新與回復)操作。
 
-依[第 2.5 節](#25-輸出與保護)準備同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt`，放在受信任的傳輸媒體同一目錄。套件含授權檔，請限制存取權限。SHA256 可偵測傳輸損毀，若檔案和雜湊值可能同時遭竄改，請另向發行者核對雜湊值。
+## Windows 部署
 
-以下假設來源為 `E:\`。請依實際環境修改來源與版本目錄，並在同一個 PowerShell 視窗執行。每次部署都使用新的空目錄。
+使用 Windows PowerShell 5.1 或 PowerShell 7。在離線主機啟動 Docker Desktop，依[建置機檢查指令](#準備建置機)確認 Docker 使用 Linux 容器、Compose 和 tar 可用。將兩個交付檔案放在同一個來源目錄。
+
+以下範例從 `E:\` 讀取套件。請在同一個 PowerShell 視窗依序執行，每段都要成功才進行下一段。資料夾名稱可依實際 Build ID 調整，每次使用新的版本目錄。
+
+### Windows 驗證與解壓
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $SourceDir = 'E:\'
-$ReleaseDir = 'C:\AzureAITranslatorOffline\releases\20260505_150000'
+$ReleaseDir = 'C:\AzureAITranslatorOffline\releases\20260508_150000_1a2b3c4d'
 $ComposeFile = '.\archive\run-disconnected-container-docker-compose.yaml'
 $ImageTar = '.\archive\oci-azure-translator-text-translation.tar'
-if (Test-Path -LiteralPath $ReleaseDir) { throw "版本目錄已存在，請另選新目錄。" }
-New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
-Set-Location -LiteralPath $ReleaseDir
 ```
 
-## 3.2 驗證套件並解壓
-
-請整段執行。指令只複製清單指定的檔案，檢查檔名和 SHA256 後才解壓。若中途失敗，請停止部署並確認兩個檔案來自同一次建置。
+整段執行以下指令。校驗檔必須只有一筆，且檔名與 SHA-256 都符合才會解壓。
 
 ```powershell
 & {
+    if (Test-Path -LiteralPath $ReleaseDir) { throw '請另選尚未使用的版本目錄。' }
+    New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
     Set-Location -LiteralPath $ReleaseDir
     if (@(Get-ChildItem -Force).Count -ne 0) { throw '請使用新的空目錄。' }
     Copy-Item -LiteralPath (Join-Path $SourceDir 'SHA256SUMS.txt') -Destination .
@@ -721,175 +319,120 @@ Set-Location -LiteralPath $ReleaseDir
 }
 ```
 
-## 3.3 檢查解壓內容
+### Windows 載入映像
 
-從解壓根目錄執行。Compose 檔放在 `archive` 內，`--project-directory .` 讓相對路徑以解壓根目錄為準。若此時就切到 `archive`，容器可能會掛載空目錄。
-
-```powershell
-Set-Location -LiteralPath $ReleaseDir
-foreach ($file in @($ImageTar, $ComposeFile)) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "找不到 $file" }
-}
-foreach ($dir in @('.\azure-ai-translator\models', '.\azure-ai-translator\license',
-                   '.\compose_config\dotnet_translate\TranslateFiles')) {
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "找不到 $dir" }
-}
-docker compose --project-directory . -f $ComposeFile config --quiet
-if ($LASTEXITCODE -ne 0) { throw 'Compose 設定驗證失敗。' }
-```
-
-## 3.4 載入 Docker 映像檔
-
-v2 將映像檔標記為 `translator-offline:<映像檔 ID 前 12 碼>`。離線 Compose 使用 `pull_policy: never`。請比對 `docker load` 顯示的標籤與 Compose 指定的標籤，兩者應相同。
+先套用[啟動前的部署設定](#啟動前的部署設定)，再執行以下檢查。若修改過 YAML，請重新執行 `config --quiet` 檢查語法。
 
 ```powershell
-docker load -i $ImageTar
-if ($LASTEXITCODE -ne 0) { throw '載入映像檔失敗。' }
-docker compose --project-directory . -f $ComposeFile config --images
-docker image ls translator-offline
+& {
+    Set-Location -LiteralPath $ReleaseDir
+    foreach ($file in @($ImageTar, $ComposeFile)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "找不到 $file" }
+    }
+    foreach ($dir in @('.\azure-ai-translator\models', '.\azure-ai-translator\license',
+                       '.\compose_config\dotnet_translate\TranslateFiles')) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "找不到 $dir" }
+    }
+    docker compose --project-directory . -f $ComposeFile config --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Compose 設定驗證失敗。' }
+    docker load -i $ImageTar
+    if ($LASTEXITCODE -ne 0) { throw '載入映像失敗。' }
+    $ImageRef = docker compose --project-directory . -f $ComposeFile config --images
+    if ($LASTEXITCODE -ne 0 -or !$ImageRef) { throw '無法取得 Compose 映像名稱。' }
+    docker image inspect --format '{{.Id}}' $ImageRef
+    if ($LASTEXITCODE -ne 0) { throw '找不到 Compose 指定的本機映像。' }
+    "Compose image = $ImageRef"
+}
 ```
 
-## 3.5 啟動離線容器
+比對 `docker load` 顯示的標籤、Compose 指定的標籤及 Image ID 前 12 碼。若不一致，請停止部署。**若主機已有正在使用的服務，請跳到[切換版本](#切換版本)。**
+
+### Windows 啟動
 
 ```powershell
 Set-Location -LiteralPath $ReleaseDir
 docker compose --project-directory . -f $ComposeFile up -d --pull never
-if ($LASTEXITCODE -ne 0) { throw '容器啟動失敗。' }
-docker ps --filter 'name=azure-ai-translator'
+if ($LASTEXITCODE -ne 0) { throw '啟動容器失敗。' }
+docker compose --project-directory . -f $ComposeFile ps
 ```
 
-容器名稱預設為 `azure-ai-translator`。若服務只供本機使用，可將離線 Compose 的主機連接埠綁定為 `127.0.0.1:5000:5000` 後重新執行啟動指令。若需提供其他主機使用，請依部署環境限制可連入的來源。
+### Windows 驗收
 
-## 3.6 測試本機 API
-
-下列範例使用 `en` 與 `zh-Hant`。若選擇其他語言，請將 `zh-Hant` 及 `早安。` 換成已下載的語言代碼與該語言的測試句。
-
-模型載入可能需要數分鐘。下列指令會先檢查 `/ready`，再分別測試英翻繁中和繁中翻英。若還沒就緒，請稍候再執行。若調整過主機連接埠，請同步修改網址。
+模型載入可能需要數分鐘。請把 `$languages` 改為交付清單中**英文以外**的語言。範例適用於預設的英文與繁中。若也選擇了日文和韓文，請填 `@('zh-Hant','ja','ko')`。若調整了主機 IP 或連接埠，請一併修改 `$base`。
 
 ```powershell
+# Verify-WindowsAPI
 & {
+    $ErrorActionPreference = 'Stop'
     $base = 'http://127.0.0.1:5000'
-    $ready = Invoke-WebRequest -Uri "$base/ready" -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
-    if ($ready.StatusCode -ne 200) { throw '服務尚未就緒。' }
-    $tests = @(
-        @{ From = 'en'; To = 'zh-Hant'; Text = 'Good morning.' }
-        @{ From = 'zh-Hant'; To = 'en'; Text = '早安。' }
-    )
-    foreach ($test in $tests) {
-        $uri = "$base/translate?api-version=3.0&from=$($test.From)&to=$($test.To)"
-        $body = ConvertTo-Json -InputObject @(@{ Text = $test.Text }) -Compress
-        $result = Invoke-RestMethod -Uri $uri -Method Post -TimeoutSec 60 -ErrorAction Stop `
-            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
-        $translation = $result[0].translations[0]
-        if ($translation.to -ne $test.To -or [string]::IsNullOrWhiteSpace($translation.text)) {
-            throw "翻譯結果不符預期，目標語言為 $($test.To)。"
+    $languages = @('zh-Hant')
+    if (!$languages.Count) { throw '請指定至少一種非英文語言。' }
+    $ready = Invoke-RestMethod -Uri "$base/ready" -UseBasicParsing -TimeoutSec 10
+    if ($ready.ready -ne 'ready') { throw '模型尚未就緒。' }
+
+    function Test-TranslatorRoute($From, $To, $Sample, [switch]$Transliterate) {
+        $path = "/translate?api-version=3.0&from=$From&to=$To"
+        if ($Transliterate) {
+            $path = "/transliterate?api-version=3.0&language=zh-Hant&fromScript=$From&toScript=$To"
         }
-        "$($test.From) -> $($test.To)  $($translation.text)"
+        $json = ConvertTo-Json -InputObject @(@{Text=$Sample}) -Compress
+        $result = Invoke-RestMethod -Uri "$base$path" -Method Post -TimeoutSec 60 -UseBasicParsing `
+            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json))
+        if ($Transliterate) {
+            $item = $result[0]
+            $target = $item.script
+        } else {
+            $item = $result[0].translations[0]
+            $target = $item.to
+        }
+        if ($target -ne $To -or [string]::IsNullOrWhiteSpace($item.text) -or $item.text.Trim() -eq $Sample) {
+            throw "回應不符合預期 $From -> $To"
+        }
+        Write-Host "$From -> $To  $($item.text)"
+        return $item.text
+    }
+
+    foreach ($lang in $languages) {
+        $translated = Test-TranslatorRoute 'en' $lang 'Good morning, how are you today?'
+        $null = Test-TranslatorRoute $lang 'en' $translated
+    }
+    if ('zh-Hant' -in $languages) {
+        $null = Test-TranslatorRoute 'Hant' 'Latn' '早安' -Transliterate
+        $null = Test-TranslatorRoute 'Latn' 'Hant' 'Zǎo ān' -Transliterate
     }
 }
 ```
 
-請確認兩筆譯文的語意及目標語言都正確。若回傳 `503`，先查看 `docker logs --tail 100 azure-ai-translator`，確認模型是否仍在載入。
+確認每種語言都有正反兩筆合理譯文。若含繁中，還應看到 `Hant -> Latn` 和 `Latn -> Hant`。若 `/ready` 尚未就緒或回傳 503，稍候再執行驗收區塊。持續失敗請看[疑難排解](#疑難排解)。
 
-## 3.7 停止離線容器
+### Windows 停止服務
 
-只有需要停機時才執行。保留版本目錄，以便日後重啟。
+只有需要停機時才執行。確定 `$ReleaseDir` 指向目前使用的版本，並保留該目錄以便[再次啟動](#windows-啟動)。
 
 ```powershell
 Set-Location -LiteralPath $ReleaseDir
 docker compose --project-directory . -f $ComposeFile down
-if ($LASTEXITCODE -ne 0) { throw '容器未正常停止。' }
+if ($LASTEXITCODE -ne 0) { throw '停止容器失敗。' }
 ```
 
-## 3.8 離線執行常見問題
+## Linux 部署
 
-| 現象 | 處理方式 |
-| --- | --- |
-| 找不到模型或授權 | 回到版本根目錄，依第 3.3 節檢查掛載來源。啟動時保留 `--project-directory .`。 |
-| `image not found` | 載入同一套件內的映像檔，核對第 3.4 節的標籤。 |
-| 連接埠 5000 已占用 | 用 `Get-NetTCPConnection -LocalPort 5000` 查看 `OwningProcess`，再用 `Get-Process -Id` 搭配該編號查詢。必要時將連接埠對應改為 `5001:5000`，重新執行第 3.5 節，改用主機連接埠 5001 測試。 |
-| 啟動後退出或反覆重啟 | 用 `docker ps -a` 和 `docker logs --tail 100 azure-ai-translator` 查看錯誤。檢查授權效期、映像檔與模型是否來自同一套件，以及 Docker Desktop 可用記憶體。 |
+準備 Linux x86-64 主機、Docker Engine、Docker Compose 外掛、Bash 4 以上、GNU `sha256sum`、`tar` 和 `gzip`。下方的權限範例使用 `setfacl`，自動驗收範例使用 Python 3 標準函式庫。請在進入離線環境前備妥所需工具。若只有 `curl`，可先做[單一語言的 API 抽測](#用-curl-抽測翻譯)。
 
----
+確認帳號可以使用 Docker 並在 `/opt/azure-ai-translator-offline/releases` 建立目錄。請在同一個 Bash 工作階段依序執行，每段出錯時先停止。範例以 `/mnt/usb` 為交付來源。
 
-# 4. Windows 更新既有離線伺服器上的 image 與 models
-
-## 4.1 準備新版
-
-1. 記錄現行版本路徑、映像檔 ID、連接埠與自訂詞彙表設定，保留該版本的映像檔、模型、授權與 Compose 檔。
-2. 依第 3.1 至 3.4 節操作，將 `$ReleaseDir` 換成新的目錄。完成雜湊驗證、解壓、檢查及載入後才安排切換。舊版此時仍可繼續服務。
-3. 若有自訂詞彙表，先備份，核對新版格式後再匯入新目錄。請勿把舊版模型或授權複製到新版。
-
-## 4.2 切換版本
-
-新舊版共用容器名稱和連接埠，切換時會短暫中斷服務。以下假設舊版在 `20260501_120000`，新版在 `20260505_150000`。請依實際路徑修改。
-
-```powershell
-$ErrorActionPreference = 'Stop'
-$OldDir = 'C:\AzureAITranslatorOffline\releases\20260501_120000'
-$NewDir = 'C:\AzureAITranslatorOffline\releases\20260505_150000'
-$ComposeFile = '.\archive\run-disconnected-container-docker-compose.yaml'
-& {
-    Set-Location -LiteralPath $OldDir
-    docker compose --project-directory . -f $ComposeFile down
-    if ($LASTEXITCODE -ne 0) { throw '停止舊版失敗，暫停切換。' }
-    Set-Location -LiteralPath $NewDir
-    docker compose --project-directory . -f $ComposeFile up -d --pull never
-    if ($LASTEXITCODE -ne 0) { throw '新版啟動失敗，請依第 4.3 節回復。' }
-}
-```
-
-依第 3.6 節驗證新版。後續若要使用第 3.7 節，請將 `$ReleaseDir` 設為目前實際執行的版本。保留舊版直到觀察期結束。
-
-## 4.3 回復舊版
-
-若切換後新版無法啟動或翻譯測試失敗，使用第 4.2 節的變數停止新版，重新載入並啟動舊版。若舊版使用 v1 的 `latest` 標籤，重新載入可還原該版本的映像檔。
-
-```powershell
-& {
-    Set-Location -LiteralPath $NewDir
-    docker compose --project-directory . -f $ComposeFile down
-    if ($LASTEXITCODE -ne 0) { throw '請確認新版已停止，再回復舊版。' }
-    Set-Location -LiteralPath $OldDir
-    docker load -i .\archive\oci-azure-translator-text-translation.tar
-    if ($LASTEXITCODE -ne 0) { throw '舊版映像檔載入失敗。' }
-    docker compose --project-directory . -f $ComposeFile up -d --pull never
-    if ($LASTEXITCODE -ne 0) { throw '舊版啟動失敗。' }
-}
-```
-
-回復後再執行第 3.6 節測試，確認雙向翻譯均可用。
-
----
-
-# 5. Linux 離線執行下載好的 Docker image
-
-## 5.1 Linux 伺服器前置需求
-
-離線端需要 Linux x86-64、Docker Engine、Docker Compose 外掛、Bash 4 以上、GNU `sha256sum`、`tar`、`gzip` 和 `curl`。請確認帳號有執行 Docker 的權限，且能在版本根目錄下建立新目錄。如需管理權限，依組織規範使用 `sudo`。
+### Linux 驗證與解壓
 
 ```bash
 docker version
 docker compose version
-docker ps
-```
-
-## 5.2 將套件帶到 Linux 離線伺服器
-
-依[第 2.5 節](#25-輸出與保護)準備同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt`，放在受信任的傳輸媒體同一目錄。套件包含授權檔，請限制存取權限。以下假設來源為 `/mnt/usb`，版本根目錄為 `/opt/azure-ai-translator-offline/releases`。請先由管理員備妥可寫入的版本根目錄。
-
-在同一個 Bash 工作階段執行以下指令，版本名稱依實際環境調整。
-
-```bash
 source_dir=/mnt/usb
-release_dir=/opt/azure-ai-translator-offline/releases/20260505_150000
+release_dir=/opt/azure-ai-translator-offline/releases/20260508_150000_1a2b3c4d
 compose_file=./archive/run-disconnected-container-docker-compose.yaml
 image_tar=./archive/oci-azure-translator-text-translation.tar
 ```
 
-## 5.3 驗證套件並解壓
-
-整段執行，僅在新目錄中處理。若清單格式、檔名或雜湊不符，指令會在解壓前停止。請先確認 `SHA256SUMS.txt` 來源可信。
+每次部署都要使用新目錄。以下指令會檢查校驗檔格式與檔名，從來源複製指定檔案，核對 SHA-256 後才解壓。
 
 ```bash
 (
@@ -909,11 +452,9 @@ image_tar=./archive/oci-azure-translator-text-translation.tar
 )
 ```
 
-成功時應看到檔名後方顯示 `OK`，且解壓過程沒有任何錯誤。若有錯誤，請停止部署並重新取得正確的套件。
+確認校驗程式在檔名後顯示 `OK` 且解壓過程沒有錯誤，再依[啟動前的部署設定](#啟動前的部署設定)編輯解壓後的 YAML。
 
-## 5.4 檢查解壓內容
-
-請從套件根目錄使用 `--project-directory .`，讓 Compose 依照該目錄解析所有相對路徑。
+### Linux 載入映像
 
 ```bash
 (
@@ -927,65 +468,119 @@ image_tar=./archive/oci-azure-translator-text-translation.tar
     test -d "$dir" || { echo "找不到目錄 $dir" >&2; exit 1; }
   done
   docker compose --project-directory . -f "$compose_file" config --quiet
+  docker load -i "$image_tar"
+  image=$(docker compose --project-directory . -f "$compose_file" config --images)
+  printf 'Compose image = %s\n' "$image"
+  docker image inspect --format 'ID={{.Id}} User={{.Config.User}}' "$image"
 )
 ```
 
-## 5.5 載入 Docker 映像檔
+確認載入的標籤與 Compose 一致，且 `translator-offline:` 後面的字串符合 Image ID 前 12 碼。記下 `User` 欄位。
+
+### Linux 掛載權限
+
+部署前請建立 `logs`、`output` 和 `hotfix` 目錄。容器需要讀取模型、設定、授權及詞彙表，並寫入 `logs`。請使用實際映像的執行身分，例如 `65532`，各映像可能不同。
+
+以下範例適用於**未啟用 UID 重新映射的本機 Docker**，且目前帳號擁有新解壓的目錄，檔案系統支援 [POSIX ACL](https://man7.org/linux/man-pages/man1/setfacl.1.html)。若使用 Rootless Docker、[使用者命名空間重新映射](https://docs.docker.com/engine/security/userns-remap/)、具名使用者或 SELinux，請先由管理員確認主機 UID、目錄權限與安全標籤。
 
 ```bash
 (
   set -eu
   cd -- "$release_dir"
-  docker load -i "$image_tar"
-  docker compose --project-directory . -f "$compose_file" config --images
-  docker image ls translator-offline
+  image=$(docker compose --project-directory . -f "$compose_file" config --images)
+  user_spec=$(docker image inspect --format '{{.Config.User}}' "$image")
+  app_uid=${user_spec%%:*}
+  [[ $app_uid =~ ^[1-9][0-9]*$ ]] || { echo '請確認容器對應的主機 UID。' >&2; exit 1; }
+  dir=./azure-ai-translator
+  mkdir -p -m 700 "$dir"/{logs,output,hotfix}
+  setfacl -m "u:$app_uid:rwx" "$dir/logs"
+  setfacl -R -m "u:$app_uid:rX" "$dir"/{models,license} ./compose_config/dotnet_translate/TranslateFiles
 )
 ```
 
-確認載入的映像檔符合 Compose 指定的 `translator-offline:<映像檔 ID 前 12 碼>`。v2 設為 `pull_policy: never`，目標主機不會從登錄庫補抓映像檔。
+若另有功能需要寫入 `output` 或 `hotfix`，請依實際用途授予該目錄的寫入權限。**若主機已有正在使用的服務，請跳到[切換版本](#切換版本)。**
 
-## 5.6 啟動離線容器
-
-若僅供本機使用，可先將 Compose 連接埠對應調整為 `127.0.0.1:5000:5000`。若需供其他主機連線，請限制可連入的來源。
+### Linux 啟動
 
 ```bash
 (
   set -eu
   cd -- "$release_dir"
   docker compose --project-directory . -f "$compose_file" up -d --pull never
-  docker ps --filter 'name=azure-ai-translator'
+  docker compose --project-directory . -f "$compose_file" ps
 )
 ```
 
-## 5.7 測試本機 API
+### Linux 驗收
 
-下列範例使用 `en` 與 `zh-Hant`。若選擇其他語言，請將 `zh-Hant` 及 `早安。` 換成已下載的語言代碼與該語言的測試句。
-
-請使用 UTF-8 終端機。先確認 `/ready` 回應成功，再測試兩個翻譯方向。若模型尚在載入，請稍候再執行。離線端不需要輸入 Translator API 金鑰。
+先從容器內確認使用量紀錄目錄可寫入，授權與設定檔可讀取。成功時會顯示 `Mounts OK`。
 
 ```bash
-(
-  set -eu
-  base=http://127.0.0.1:5000
-  curl -fsS --max-time 10 "$base/ready" -o /dev/null
-  curl -fsS --max-time 60 \
-    "$base/translate?api-version=3.0&from=en&to=zh-Hant" \
-    -H 'Content-Type: application/json; charset=utf-8' \
-    --data '[{"Text":"Good morning."}]'
-  printf '\n'
-  curl -fsS --max-time 60 \
-    "$base/translate?api-version=3.0&from=zh-Hant&to=en" \
-    -H 'Content-Type: application/json; charset=utf-8' \
-    --data '[{"Text":"早安。"}]'
-  printf '\n'
-)
+docker exec azure-ai-translator bash -ec \
+  'test -w /logs && test -x /logs && test -r /license/license.dat && test -r "$TRANSLATORSYSTEMCONFIG" && echo "Mounts OK"'
 ```
 
-請檢查兩份 JSON 回應。`translations[0].to` 應依序為 `zh-Hant` 和 `en`，且 `translations[0].text` 必須有符合原意的譯文。
+使用 UTF-8 終端機，將 `languages` 改為交付清單中**英文以外**的語言。範例適用於預設的英文與繁中。若也選擇了日文和韓文，請填 `["zh-Hant", "ja", "ko"]`。若已修改主機 IP 或連接埠，請同步調整 `base`。以下範例不需要安裝 Python 第三方套件。
 
-## 5.8 停止離線容器
+```bash
+# Verify-LinuxAPI
+python3 - <<'PY'
+import json
+from urllib.request import Request, urlopen
 
-僅在需要停機時執行。保留版本目錄供日後重啟。
+base = "http://127.0.0.1:5000"
+languages = ["zh-Hant"]
+if not languages:
+    raise SystemExit("請指定至少一種非英文語言。")
+with urlopen(base + "/ready", timeout=10) as response:
+    if json.load(response).get("ready") != "ready":
+        raise SystemExit("模型尚未就緒。")
+
+def check(src, dst, sample, transliterate=False):
+    if transliterate:
+        path = "/transliterate?api-version=3.0&language=zh-Hant&fromScript={}&toScript={}"
+    else:
+        path = "/translate?api-version=3.0&from={}&to={}"
+    body = json.dumps([{"Text": sample}]).encode("utf-8")
+    req = Request(base + path.format(src, dst), data=body,
+                  headers={"Content-Type": "application/json; charset=utf-8"})
+    with urlopen(req, timeout=60) as response:
+        result = json.load(response)[0]
+    item = result if transliterate else result["translations"][0]
+    target = item["script" if transliterate else "to"]
+    text = item["text"].strip()
+    if target.lower() != dst.lower() or not text or text == sample:
+        raise SystemExit("回應不符合預期 {} -> {}".format(src, dst))
+    print(src, "->", dst, text)
+    return text
+
+for lang in languages:
+    translated = check("en", lang, "Good morning, how are you today?")
+    check(lang, "en", translated)
+if "zh-Hant" in languages:
+    check("Hant", "Latn", "早安", True)
+    check("Latn", "Hant", "Zǎo ān", True)
+PY
+```
+
+每個語言都應有正反兩筆合理譯文。含繁中時，另有兩筆漢字與拼音轉寫結果。若 `/ready` 還沒就緒或回傳 503，請等模型載入後再執行。持續失敗請看[疑難排解](#疑難排解)。
+
+### 用 curl 抽測翻譯
+
+若只想測試一組輸入，可在 Linux 主機執行下列指令。請將 `to=zh-Hant` 換成套件內的目標語言，並依主機設定調整網址。
+
+```bash
+curl -fsS --max-time 60 \
+  'http://127.0.0.1:5000/translate?api-version=3.0&from=en&to=zh-Hant' \
+  -H 'Content-Type: application/json; charset=utf-8' \
+  --data '[{"Text":"Good morning."}]'
+```
+
+檢查回應中 `translations[0].to` 是否符合目標語言，以及 `translations[0].text` 是否有合理譯文。這項抽測只涵蓋一個方向，完整驗收請依上節逐一測試。其他參數見 [Translator 容器文字翻譯 API](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/translate-text-parameters)。
+
+### Linux 停止服務
+
+只有需要停機時才執行。確認 `release_dir` 指向目前使用的版本，保留該目錄以便[再次啟動](#linux-啟動)。
 
 ```bash
 (
@@ -995,70 +590,181 @@ image_tar=./archive/oci-azure-translator-text-translation.tar
 )
 ```
 
-## 5.9 Linux 離線執行常見問題
+## 更新與回復
+
+更新時將兩份套件放在不同的版本目錄中。新舊服務預設共用容器名稱與連接埠，切換期間會短暫中斷，請安排維護時間。
+
+### 停機前檢查
+
+- [ ] 記錄現行版本目錄、Image ID、語言清單、授權效期、Compose 專案名稱、綁定位址、連接埠及 Docker 網路。
+- [ ] 保留舊版壓縮檔、校驗檔、映像 TAR、Compose 檔、模型與授權。確認舊版授權仍可用，並備份自訂詞彙及使用量紀錄。
+- [ ] 依 [Windows 部署](#windows-部署) 完成驗證、解壓及載入映像，或依 [Linux 部署](#linux-部署) 完成驗證、解壓、載入及掛載權限設定。此時先讓舊服務繼續運作。
+- [ ] 核對新套件的語言與授權效期。把原有的 IP、連接埠、網路和詞彙設定套用到新目錄的 YAML。保留新套件自己的映像標籤、模型路徑、Config 和授權。
+- [ ] 確認新舊目錄名稱不同，且兩份 Compose 設定都能通過檢查。範例使用目錄名稱作為預設專案名稱。若原本有用 `-p` 指定專案名稱，操作該服務時也要指定相同名稱。
+
+### 切換版本
+
+選擇主機對應的範例，先修改兩個目錄路徑。指令會在停機前核對兩邊的必要檔案和 Compose 設定，確認要啟動的映像已存在，再依序停止來源服務並啟動目標服務。請保留目前的終端機工作階段供回復時使用。
+
+#### Windows 切換
+
+```powershell
+$OldDir = 'C:\AzureAITranslatorOffline\releases\20260501_120000_5c6d7e8f'
+$NewDir = 'C:\AzureAITranslatorOffline\releases\20260508_150000_1a2b3c4d'
+$ComposeFile = '.\archive\run-disconnected-container-docker-compose.yaml'
+$ImageTar = '.\archive\oci-azure-translator-text-translation.tar'
+
+function Switch-TranslatorRelease($FromDir, $ToDir, [switch]$Reload) {
+    $ErrorActionPreference = 'Stop'
+    Push-Location
+    try {
+        if ($FromDir -eq $ToDir) { throw '來源與目標目錄相同。' }
+        foreach ($dir in @($FromDir, $ToDir)) {
+            Set-Location -LiteralPath $dir
+            if ($Reload -and $dir -eq $FromDir) { continue }
+            foreach ($file in @($ComposeFile, $ImageTar, '.\azure-ai-translator\license\license.dat')) {
+                if ((Get-Item -LiteralPath $file).Length -le 0) { throw "空檔案 $file" }
+            }
+            if (!(Test-Path -LiteralPath '.\azure-ai-translator\models\Config' -PathType Container)) {
+                throw "找不到模型設定 $dir"
+            }
+            docker compose --project-directory . -f $ComposeFile config --quiet
+            if ($LASTEXITCODE -ne 0) { throw "Compose 設定錯誤 $dir" }
+        }
+        Set-Location -LiteralPath $ToDir
+        if ($Reload) {
+            docker load -i $ImageTar
+            if ($LASTEXITCODE -ne 0) { throw '重新載入映像失敗。' }
+        }
+        $ref = docker compose --project-directory . -f $ComposeFile config --images
+        if ($LASTEXITCODE -ne 0 -or !$ref) { throw '無法取得目標映像名稱。' }
+        docker image inspect --format '{{.Id}}' $ref
+        if ($LASTEXITCODE -ne 0) { throw '目標映像不存在。' }
+
+        Set-Location -LiteralPath $FromDir
+        docker compose --project-directory . -f $ComposeFile down
+        if ($LASTEXITCODE -ne 0) { throw '停止來源服務失敗。' }
+        Set-Location -LiteralPath $ToDir
+        docker compose --project-directory . -f $ComposeFile up -d --pull never
+        if ($LASTEXITCODE -ne 0) { throw '啟動目標服務失敗，請檢查日誌並回復。' }
+    } finally { Pop-Location }
+}
+
+Switch-TranslatorRelease $OldDir $NewDir
+```
+
+切換成功後將 `$ReleaseDir` 設為 `$NewDir`，執行 [Windows 驗收](#windows-驗收)。
+
+#### Linux 切換
+
+```bash
+old_dir=/opt/azure-ai-translator-offline/releases/20260501_120000_5c6d7e8f
+new_dir=/opt/azure-ai-translator-offline/releases/20260508_150000_1a2b3c4d
+compose_file=./archive/run-disconnected-container-docker-compose.yaml
+image_tar=./archive/oci-azure-translator-text-translation.tar
+
+switch_translator_release() (
+  set -eu
+  [[ $1 != "$2" ]] || { echo '來源與目標目錄相同。' >&2; exit 1; }
+  for dir in "$1" "$2"; do
+    cd -- "$dir"
+    if [[ ${3:-} == reload && $dir == "$1" ]]; then continue; fi
+    for file in "$compose_file" "$image_tar" ./azure-ai-translator/license/license.dat; do
+      test -s "$file" || { echo "找不到檔案或檔案為空 $dir/$file" >&2; exit 1; }
+    done
+    test -d ./azure-ai-translator/models/Config
+    docker compose --project-directory . -f "$compose_file" config --quiet
+  done
+  cd -- "$2"
+  if [[ ${3:-} == reload ]]; then
+    docker load -i "$image_tar"
+  fi
+  ref=$(docker compose --project-directory . -f "$compose_file" config --images)
+  docker image inspect --format '{{.Id}}' "$ref"
+  cd -- "$1"
+  docker compose --project-directory . -f "$compose_file" down
+  cd -- "$2"
+  docker compose --project-directory . -f "$compose_file" up -d --pull never
+)
+
+switch_translator_release "$old_dir" "$new_dir"
+```
+
+切換成功後執行 `release_dir="$new_dir"`，再做 [Linux 驗收](#linux-驗收)。
+
+### 回復舊版
+
+若停機前檢查失敗，先修正問題，讓原本服務繼續運作。若原服務已停止，而目標服務無法啟動、翻譯驗收失敗或詞彙設定異常，請先保留錯誤日誌，再於同一個終端機執行對應的回復指令。這會先從舊版 TAR 載入原映像，再停止目標服務並啟動原服務。
+
+**Windows PowerShell**
+
+```powershell
+Switch-TranslatorRelease $NewDir $OldDir -Reload
+```
+
+**Linux Bash**
+
+```bash
+switch_translator_release "$new_dir" "$old_dir" reload
+```
+
+回復成功後，將 `$ReleaseDir` 或 `release_dir` 指回舊版，依舊版的語言清單及網址重新驗收。若已關閉終端機，請先從切換範例重新設定變數並載入函式定義，略過最後一行切換指令。保留舊版檔案，直到新服務通過驗收且觀察期結束。
+
+## 疑難排解
+
+### 建置時
+
+先看 `archive\log-local-<Build ID>.log` 中最後一個步驟，再對照下表。請避免公開原始日誌、金鑰或授權檔。
 
 | 現象 | 處理方式 |
 | --- | --- |
-| 無法連接 Docker daemon | 先用 `docker version` 檢查伺服器狀態。使用 systemd 的主機可執行 `sudo systemctl status docker`。如為權限不足，請洽管理員。 |
-| 找不到 `docker compose` | 透過組織核准的套件來源安裝 Docker Compose 外掛，再執行 `docker compose version`。 |
-| 找不到模型或授權 | 確認工作目錄及 `--project-directory .`，檢查容器執行身分對掛載檔案的權限。啟用 SELinux 時也須確認掛載目錄的標籤。 |
-| 連接埠 5000 已占用 | 執行 `sudo ss -ltnp 'sport = :5000'`。必要時將主機連接埠改成 `5001:5000`，重做第 5.6 節，改用 5001 測試。 |
-| 容器立刻退出或不斷重啟 | 用 `docker ps -a` 和 `docker logs --tail 100 azure-ai-translator` 查看錯誤。確認記憶體充足、授權仍有效，且模型、授權和映像檔來自同一套件。 |
+| `Model download failed (other)` 或 `exit 255` | 下載量、經過時間和退出碼都無法證明模型完整或逾時。若畫面顯示 `CHECK`，等待後續驗證。若已停止，依[接續建置](#接續建置)檢查同批次資料。 |
+| `current`、`current.env` 在 Windows 顯示 0 bytes | 可能是 Linux 符號連結。確認 `models\Config` 下兩個 UUID 設定檔都在，保留原狀，避免手動建立空白檔。 |
+| `context deadline exceeded` | [Microsoft 容器 FAQ](https://learn.microsoft.com/en-us/azure/ai-services/containers/container-faq) 說明模型下載的一小時限制。請檢查連線、Proxy 和下載速度。 |
+| `exit 124` | 檢查 Docker、網路和外層等待時間 `-DownloadWatchdogMinutes`。這與服務端逾時分開計算。 |
+| HTTP 401、403 或 `authorization` | 核對金鑰與端點是否屬於同一資源，並檢查離線容器使用資格及方案。 |
+| HTTP 429 或暫時性網路錯誤 | 映像拉取會依參數重試。若發生在模型或授權下載，先確認是否已有完整檔案可供接續。 |
+| 磁碟空間不足 | 封裝前可用空間需達驗證副本大小的 2.05 倍加 256 MiB。另檢查 Docker Desktop 虛擬磁碟空間。 |
+| `Isolated readiness timed out` | 檢查記憶體、授權、模型及映像中的 Bash、timeout、base64、cat。若模型載入較慢，可在接續時加上 `-ReadyTimeoutSeconds 600`。 |
+| `Existing package checksum mismatch` | 核對同一 Build ID 的套件和校驗檔，從可信備份還原相符檔案，保留原始資料供查驗。 |
+| `Cleanup failed` 或建置機意外關機 | 用 `docker compose ls -a` 及 `docker ps -a` 找出該批次的下載或測試專案。接續不會清理先前殘留的專案。 |
 
----
+建置腳本透過子程序環境把金鑰交給下載容器，不會建立或覆寫 Compose 的 `.env`。下載期間，具備 Docker 管理權限的人員可能看見金鑰。若有外洩疑慮，請依組織程序輪替金鑰。
 
-# 6. Linux 更新既有離線伺服器上的 image 與 models
+### 部署時
 
-## 6.1 準備新版
-
-1. 保留現有版本目錄、授權、映像檔、SHA256 與 Compose 設定。記錄原本的連接埠，另行備份自訂詞彙表。
-2. 依第 5.2 至 5.5 節將新版放在另一個目錄，完成雜湊驗證、解壓、檢查及載入。此時舊版仍可繼續服務。
-3. 需要沿用自訂詞彙表時，確認相容性後再匯入新版目錄。請勿混用新舊版的授權與模型。
-
-## 6.2 切換版本
-
-由於預設容器名稱和連接埠相同，需先停止舊版才能啟動新版。請安排維護時間，並修改下列範例路徑。
+以下查詢適用於 PowerShell 和 Bash。預設容器名稱是 `azure-ai-translator`，若有更名請同步調整。
 
 ```bash
-old_dir=/opt/azure-ai-translator-offline/releases/20260501_120000
-new_dir=/opt/azure-ai-translator-offline/releases/20260505_150000
-compose_file=./archive/run-disconnected-container-docker-compose.yaml
-(
-  set -eu
-  cd -- "$old_dir"
-  docker compose --project-directory . -f "$compose_file" down
-  cd -- "$new_dir"
-  docker compose --project-directory . -f "$compose_file" up -d --pull never
-)
+docker ps -a --filter name=azure-ai-translator
+docker logs --tail 100 azure-ai-translator
 ```
 
-重新執行第 5.7 節確認雙向翻譯。如果後續要使用第 5.8 節，請將 `release_dir` 設為目前實際執行的版本。確認服務穩定並完成觀察後，再依組織政策清理舊版。
+| 現象 | 處理方式 |
+| --- | --- |
+| 無法連接 Docker | 確認 `docker version` 能顯示 Server。Windows 檢查 Docker Desktop 和 Linux 容器模式。Linux 檢查 Docker daemon、Compose 外掛及帳號權限。 |
+| `image not found` | 重新核對同一版本的 TAR 與 Compose 標籤，從本機執行 `docker load`。 |
+| 找不到模型或授權 | 確認在版本目錄使用 `--project-directory .`。Linux 另查[掛載權限](#linux-掛載權限)及 SELinux 標籤。 |
+| 容器名稱或連接埠已占用 | 檢查舊服務是否仍在運作。Windows 可用 `Get-NetTCPConnection -LocalPort 5000`，Linux 可用 `ss -ltnp 'sport = :5000'`。修改連接埠後重新套用 Compose，並調整測試網址。 |
+| 容器反覆重啟、持續回傳 503 | 查看日誌，核對可用記憶體、授權效期、`/logs` 寫入權限及映像、模型、設定是否來自同一套件。 |
+| 部分翻譯方向失敗 | 比對交付的語言清單和驗收範例，確認每種語言都有與英文互譯的模型。若要新增語言，請重新建置並部署。 |
 
-## 6.3 回復舊版
+## 附錄 安裝 Docker Desktop
 
-若新版啟動或翻譯驗證失敗，在同一個 Bash 工作階段使用第 6.2 節的變數。重新載入舊映像檔，也適用於仍使用 `latest` 標籤的 v1 套件。
+以下適用於 Windows 11 x64、WSL 2 後端及 Linux 容器。先依 [Docker Desktop 系統需求](https://docs.docker.com/desktop/setup/install/windows-install/)確認 Windows 版本、硬體虛擬化、記憶體與組織授權。Windows Server 請另選受支援的部署環境。
 
-```bash
-(
-  set -eu
-  cd -- "$new_dir"
-  docker compose --project-directory . -f "$compose_file" down
-  cd -- "$old_dir"
-  docker load -i ./archive/oci-azure-translator-text-translation.tar
-  docker compose --project-directory . -f "$compose_file" up -d --pull never
-)
+1. 在系統管理員 PowerShell 確認 WSL 狀態。尚未安裝 WSL 時，可依 [Microsoft WSL 指令說明](https://learn.microsoft.com/en-us/windows/wsl/basic-commands)執行 `wsl --install --no-distribution`，並依畫面提示重新開機。已安裝者可用 `wsl --update` 更新。
+2. 從 [Docker 官方安裝頁](https://docs.docker.com/desktop/setup/install/windows-install/)取得 Docker Desktop，選用 WSL 2 後端並完成安裝。啟動 Docker Desktop，確認使用 Linux 容器。
+3. 在 PowerShell 執行 Docker 指令無須另裝 Ubuntu。若希望從 Ubuntu 終端機操作 Docker，再安裝該發行版，依 [Docker WSL 整合說明](https://docs.docker.com/desktop/features/wsl/)啟用 WSL Integration。
+4. 回到一般 PowerShell 執行以下檢查。確認 `docker version` 同時顯示 Client 和 Server，再回到[準備建置機](#準備建置機)或 [Windows 部署](#windows-部署)。
+
+```powershell
+wsl --status
+wsl --version
+docker version
+docker info --format '{{.OSType}}'
+docker compose version
+tar.exe --version
 ```
 
-回復後再次執行第 5.7 節，確認兩個方向的譯文都正常。
-
----
-
-# 7. 參考文件
-
-- [Docker Desktop for Windows 安裝指南](https://docs.docker.com/desktop/setup/install/windows-install/) 和 [WSL 2 後端設定](https://docs.docker.com/desktop/features/wsl/)
-- [Microsoft WSL 安裝指南](https://learn.microsoft.com/zh-tw/windows/wsl/install)
-- [Microsoft Azure Translator 容器的安裝與離線設定](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run?tabs=disconnected)
-- [Translator 容器設定參數](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/configuration) 和 [容器常見錯誤與模型下載逾時](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/container-faq)
-- [Translator 容器文字翻譯 API](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/translate-text-parameters)
-- [Docker Compose 啟動參數](https://docs.docker.com/reference/cli/docker/compose/up/) 與 [映像檔下載策略](https://docs.docker.com/reference/compose-file/container-spec/#pull_policy)
-- [pichuang/azure-ai-playground 中的 Azure AI Translator Container 範例](https://github.com/pichuang/azure-ai-playground/tree/main/azure-ai-translator-container)
+若安裝失敗，先查安裝日誌中實際受阻的路徑、權限及公司裝置政策。若建置機無法拉取映像或連到 Azure，請確認 Docker Desktop 的 Proxy 設定、DNS、TLS 憑證及防火牆是否允許 `mcr.microsoft.com`、Translator 資源端點及模型下載端點。
