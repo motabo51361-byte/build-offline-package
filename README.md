@@ -1,12 +1,14 @@
 # Azure AI Translator Offline Package Builder v2.0.1
 
-在 Windows 製作繁體中文與英文雙向翻譯的離線套件，供 Windows 或 Linux 主機部署。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
+在 Windows 選擇翻譯語言並製作離線套件，供 Windows 或 Linux 主機部署。預設為英文與繁體中文。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
 
-**直接執行即可開始新建置。** 在腳本所在目錄開啟 PowerShell，執行下列指令，依提示輸入 Translator 端點與金鑰。
+**直接執行即可開始新建置。** 在腳本所在目錄開啟 PowerShell，執行下列指令，先選語言，再依提示輸入 Translator 端點與金鑰。
 
 ```powershell
 .\build-offline-package.ps1
 ```
+
+語言選單可按 Enter 沿用英文與繁中，或輸入 `1,3,4` 選擇繁中、日文與韓文。也可以使用 `-Languages 'zh-Hant,ja,ko'` 跳過選單。英文會自動加入。
 
 已有下載資料或 STEP 3 顯示 `other, exit 255` 時，可依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
 
@@ -466,11 +468,11 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 
 使用 Windows PowerShell 5.1 或 PowerShell 7，啟動 Docker Desktop 並切換至 Linux 容器，確認 `docker compose` 和 `tar.exe` 可用。建議使用路徑短、權限受限的本機磁碟目錄。請勿將模型、授權或建置目錄放在 Git 或雲端同步資料夾。
 
-如果手上已有 Build ID，請直接看[第 2.3 節](#23-接續建置)。下列兩個範例都會連線，請擇一執行。
+如果手上已有 Build ID，請直接看[第 2.3 節](#23-接續建置)。本節的新建置範例都會連線，請擇一執行。
 
 1. 在 Azure 入口網站開啟已獲准使用離線容器、且已設定相應承諾用量方案的 Translator 資源。從「金鑰與端點」取得資源金鑰與 HTTPS 端點。詳見 [Microsoft 離線容器設定](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/disconnected-containers)。
 2. 在放有 `build-offline-package.ps1` 的目錄開啟 PowerShell。範例使用 `D:\TranslatorBuild`，請依本機環境調整。
-3. 執行指令後，依提示輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`，再輸入 `TRANSLATOR_KEY`。金鑰不會顯示在畫面上。請記下本次 Build ID。
+3. 在語言選單按 Enter 接受預設值，或輸入以逗號分隔的編號或語言代碼。接著依提示輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`，再輸入 `TRANSLATOR_KEY`。金鑰不會顯示在畫面上。請記下本次 Build ID。
 
 **下載映像檔、模型與授權**
 
@@ -485,6 +487,26 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 ```
 
 第二個範例會查找本機的 `mcr.microsoft.com/azure-cognitive-services/translator/text-translation:latest`，找不到就停止。若只有先前建置的映像 TAR 和完整模型，請使用 `-RecoverLocal`。
+
+### 選擇下載語言
+
+[Microsoft 的離線容器設定](https://learn.microsoft.com/en-us/azure/ai-services/translator/containers/install-run) 要求清單包含英文 `en`。腳本會自動加入英文、合併重複代碼，並要求至少選擇一種其他語言。選單提供以下捷徑。
+
+| 編號 | 語言 | 編號 | 語言 |
+| --- | --- | --- | --- |
+| 1 | 繁體中文 `zh-Hant` | 6 | 德文 `de` |
+| 2 | 簡體中文 `zh-Hans` | 7 | 西班牙文 `es` |
+| 3 | 日文 `ja` | 8 | 越南文 `vi` |
+| 4 | 韓文 `ko` | 9 | 泰文 `th` |
+| 5 | 法文 `fr` | 10 | 印尼文 `id` |
+
+可輸入 `1,3,4` 或 `zh-Hant,ja,ko`。若只要英文、日文與法文，可直接執行下列指令。
+
+```powershell
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -Languages 'ja,fr'
+```
+
+腳本接受語言代碼，也會檢查格式。實際支援的語言取決於 Translator 容器版本與可用模型。增加語言會增加所需頻寬、儲存空間及記憶體。若已同時傳入 `-Endpoint` 和 `-TranslatorKey` 且未指定語言，腳本沿用預設值，不會在自動化流程中插入選單。
 
 ## 2.2 參數與預設值
 
@@ -502,6 +524,7 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 
 | 參數 | 預設值 | 用途 |
 | --- | --- | --- |
+| `-Languages` | 互動選單，預設 `en,zh-Hant` | 可傳入逗號分隔的字串或 PowerShell 字串陣列。不能用於接續舊建置。 |
 | `-ImageTag` | `latest` | MCR 來源標籤。建置時記錄 Image ID，接續時固定使用該 ID。 |
 | `-UseLocalImage` | 關閉 | 跳過 `docker pull`，仍須下載模型與授權。 |
 | `-MaxAttempts` | `3` | 僅控制拉取映像檔的總嘗試次數，包含第一次，可設 1 至 8。 |
@@ -525,12 +548,14 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 .\build-offline-package.ps1 -BuildRoot $root -RecoverLocal 20260508_150000_1a2b3c4d
 ```
 
+本機接續讀取 `build.json` 的語言清單，不會再顯示選單。尚未記錄語言清單的舊版建置沿用 `en,zh-Hant`。若要改變語言組合，請建立新批次。
+
 本機接續支援 v2.0.0、v2.0.1 及先前的本機修正版工作目錄。無法沿用 v1 的部分下載。請勿將 `local-` 前綴放入 Build ID。腳本不會呼叫 Azure 端點、執行 `docker pull`、下載模型或更新授權。
 
 | 手上的資料 | 本機接續時的處理 |
 | --- | --- |
 | Image TAR、`image.json` 都在，但 Docker 快取已移除 | 先核對 SHA-256 和 TAR 標籤，再以 `docker load` 載入本機 TAR，確認 Image ID。 |
-| STEP 3 回傳 255，尚無 `models.json` | 從 `models/Config` 讀取唯一的環境設定和 JSON 路由，檢查四組模型、manifest 與 `license.dat`。全部通過離線實測後建立檢查點。 |
+| STEP 3 回傳 255，尚無 `models.json` | 從 `models/Config` 讀取唯一的環境設定和 JSON 路由，檢查選定語言的模型、manifest 與 `license.dat`。全部通過離線實測後建立檢查點。 |
 | 已有 `models.json` | 核對原有檔案雜湊，重新測試離線服務。已存在的套件只核對校驗檔，不覆寫。 |
 | 只有 Image、模型未下載完、授權失效或設定無法判定 | 停止並保留資料。先找回同一次建置的完整檔案。若要重新下載，直接執行腳本建立新批次。 |
 
@@ -538,16 +563,40 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 
 ## 2.4 建置與驗證流程
 
-全新建置先檢查端點、固定映像版本並下載模型及授權。下載時每 30 秒顯示落盤容量和經過時間。端點回應只代表可連線，尚未證實金鑰有效。兩種建置方式共用以下驗證流程。
+全新建置先檢查端點、固定映像版本並下載模型及授權。端點回應只代表可連線，尚未證實金鑰有效。兩種建置方式共用以下驗證流程。
 
 | 步驟 | 檢查與處理 |
 | --- | --- |
-| 1、2　映像檔 | 驗證 `image.json` 記錄的 SHA-256、TAR 的 `manifest.json`、`translator-offline:<Image ID 前 12 碼>` 標籤與本機 Image ID。 |
-| 3、4　模型與授權 | 解析環境設定中的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，接受模型清單尾端的逗號。驗證繁中、英文雙向翻譯及轉寫的四組加密模型、對應 manifest、JSON 路由與授權。原檔留在原位。 |
-| 5　離線實測 | 使用 `network_mode: none`、`--pull never`、`DOWNLOADLICENSE=false`，唯讀掛載模型與授權，不提供金鑰或計費端點。透過 `docker exec` 在容器內呼叫 `/ready`、雙向 `/translate` 與雙向 `/transliterate`，通過後建立本機 `models.json`。 |
+| 1　環境 | 檢查 Docker、Compose、tar 與磁碟空間。新建置另檢查端點。 |
+| 2　映像檔 | 驗證 `image.json` 記錄的 SHA-256、TAR 的 `manifest.json`、`translator-offline:<Image ID 前 12 碼>` 標籤與本機 Image ID。 |
+| 3　模型與授權 | 下載選定語言的模型與授權，或在接續時沿用原始資料。 |
+| 4　檔案驗證 | 解析環境設定中的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，接受模型清單尾端的逗號。依選定語言驗證加密模型、對應 manifest、雙向 JSON 路由與授權。原檔留在原位。 |
+| 5　離線實測 | 使用 `network_mode: none`、`--pull never`、`DOWNLOADLICENSE=false`，唯讀掛載模型與授權，不提供金鑰或計費端點。容器就緒後讀取授權到期時間。透過 `docker exec` 在容器內呼叫 `/ready`，逐一測試英文與各選定語言的雙向 `/translate`。包含繁中時，另測試漢字與拼音雙向 `/transliterate`。通過後才建立本機 `models.json`。 |
 | 6　封裝 | 建立暫存壓縮檔，完整解壓，比對檔案清單和每個檔案的 SHA-256，再發布套件及校驗檔。 |
 
 腳本不執行下載的環境檔，也不跟隨 `Config/current` 或 `Config/current.env` 連結。它會在驗證副本中，以同目錄下的 UUID 普通檔案建立兩份可跨平台使用的副本。驗證期間不開放主機連接埠。交付後請在目標主機依第 3 或第 5 章驗收。
+
+### 查看進度與授權
+
+一般互動式 PowerShell 主控台會以色塊標示每一步，執行中的資料在同一行更新。底下是畫面示意。主控台太窄或輸出重新導向時，改用精簡文字。詳細時間戳、診斷資料和 API 結果保留在 `archive\log-local-<Build ID>.log`。
+
+```text
+[LANG ] en, zh-Hant
+[OK   ] 1/6  Environment       00:00:05  Docker, Compose, tar
+[OK   ] 2/6  Image & TAR       00:00:32  translator-offline:<tag>
+[RUN  ] 3/6 Models 00:02:07  RX 400.0 MiB  3.15 MiB/s  0 files saved
+```
+
+- `RX` 是下載容器非回送網卡累計接收的流量，包含協定開銷。速率依相鄰兩次取樣計算，約每 4 至 5 秒更新。容器未提供模型總量，因此不顯示推估百分比或剩餘時間。
+- `files saved` 計算已在磁碟上出現的非空 `.tgz.encrypted` 檔案，完整性會在後續驗證。即使首個模型還在接收，仍能看到網路活動。若無法讀取計數器，畫面顯示 `RX unavailable`、檔案數及耗時，下載繼續進行。
+- `CHECK` 表示下載容器回傳未分類的 255，腳本將繼續驗證。請以最終的 `READY` 或 `ERROR` 判斷結果。
+- `LIC` 顯示隔離容器啟動日誌回報的授權到期時間。日期統一顯示為 `yyyy-MM-dd HH:mm:ss`。原文未標明時區時不換算。若無可辨識的到期日，顯示 `Expiry unavailable`，不會根據檔案日期推算或重新下載授權。
+
+### 建置後的 Docker Image
+
+腳本會在測試結束後執行 [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) 清除測試容器，保留本機映像。確認交付套件和校驗檔已保存、沒有其他容器或部署依賴該映像後，可在 Docker Desktop 的 Images 頁面移除。接續建置時若本機標籤不存在，腳本會從已驗證的本機映像 TAR 還原。
+
+同一個 Image ID 可能同時有 MCR 來源標籤及 `translator-offline:<tag>`。[Docker 映像移除說明](https://docs.docker.com/reference/cli/docker/image/rm/) 指出，移除其中一個標籤時，其餘標籤仍可保留映像。請勿為清除此套件而執行全域清理。使用 `-UseLocalImage` 開始新批次仍需指定的 MCR 來源標籤。
 
 ## 2.5 輸出與保護
 
@@ -700,6 +749,8 @@ docker ps --filter 'name=azure-ai-translator'
 容器名稱預設為 `azure-ai-translator`。若服務只供本機使用，可將離線 Compose 的主機連接埠綁定為 `127.0.0.1:5000:5000` 後重新執行啟動指令。若需提供其他主機使用，請依部署環境限制可連入的來源。
 
 ## 3.6 測試本機 API
+
+下列範例使用 `en` 與 `zh-Hant`。若選擇其他語言，請將 `zh-Hant` 及 `早安。` 換成已下載的語言代碼與該語言的測試句。
 
 模型載入可能需要數分鐘。下列指令會先檢查 `/ready`，再分別測試英翻繁中和繁中翻英。若還沒就緒，請稍候再執行。若調整過主機連接埠，請同步修改網址。
 
@@ -895,6 +946,8 @@ image_tar=./archive/oci-azure-translator-text-translation.tar
 ```
 
 ## 5.7 測試本機 API
+
+下列範例使用 `en` 與 `zh-Hant`。若選擇其他語言，請將 `zh-Hant` 及 `早安。` 換成已下載的語言代碼與該語言的測試句。
 
 請使用 UTF-8 終端機。先確認 `/ready` 回應成功，再測試兩個翻譯方向。若模型尚在載入，請稍候再執行。離線端不需要輸入 Translator API 金鑰。
 

@@ -1,15 +1,21 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Build or recover an Azure AI Translator en/zh-Hant offline package on Windows.
+Build or recover an Azure AI Translator offline package on Windows.
 .DESCRIPTION
 -RecoverLocal reads an existing v2 build and uses a separate local-<id> directory.
 -Resume is also local-only. Neither mode uses keys, endpoint checks or pull.
 Missing, ambiguous or changed input stops the build. The original workspace is retained.
-Running without a build ID starts a new build and prompts for the endpoint and key.
+New builds prompt for languages, endpoint and key. English is always included.
+.PARAMETER Languages
+Comma-separated Translator language codes or a string array. Pass this parameter
+to skip the language menu. Recovery always uses the original build languages.
 .EXAMPLE
 .\build-offline-package.ps1
-Start a new build in the current directory.
+Start a new build in the current directory. Press Enter for en and zh-Hant.
+.EXAMPLE
+.\build-offline-package.ps1 -Languages 'zh-Hant,ja,ko'
+Build with English, Traditional Chinese, Japanese and Korean.
 .EXAMPLE
 .\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -RecoverLocal 20260508_150000_1a2b3c4d
 Verify an existing download without contacting Azure.
@@ -26,6 +32,8 @@ param(
     [Parameter(ParameterSetName='New')]
     [ValidatePattern('^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$')]
     [string]$ImageTag = 'latest',
+    [Parameter(ParameterSetName='New')]
+    [ValidateNotNullOrEmpty()][string[]]$Languages,
     [Parameter(ParameterSetName='New')]
     [switch]$UseLocalImage,
     [Parameter(ParameterSetName='New')]
@@ -44,7 +52,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$started = Get-Date
 $version = '2.0.1'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
@@ -60,11 +67,207 @@ $logPath = $null
 $lock = $null
 $success = $false
 $localOnly = !$online
+$buildLanguages = @('en','zh-Hant')
+
+# Detailed timestamped records stay in the log. Only short state changes go to the console.
+$ui = @{
+    Live=$false; Width=0; Step=0; Name=''; Timer=$null; Detail=''
+    BuildTimer=[Diagnostics.Stopwatch]::StartNew()
+    DownloadExit=$null; Expiry=''; Archive=''; Sum=''; Digest=''
+}
+try { $ui.Live = $Host.Name -eq 'ConsoleHost' -and ![Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 72 } catch {}
 
 function Write-Status([string]$Message) {
-    $line = ('[{0:yyyy-MM-dd HH:mm:ss}] {1}' -f (Get-Date), $Message)
-    Write-Host $line
-    if ($logPath) { [IO.File]::AppendAllText($logPath, $line + [Environment]::NewLine, $utf8) }
+    if ($logPath) {
+        $line = ('[{0:yyyy-MM-dd HH:mm:ss}] {1}' -f (Get-Date), $Message)
+        [IO.File]::AppendAllText($logPath, $line + [Environment]::NewLine, $utf8)
+    }
+}
+
+function Format-Elapsed([timespan]$Span) {
+    return ('{0:00}:{1:00}:{2:00}' -f [math]::Floor($Span.TotalHours),$Span.Minutes,$Span.Seconds)
+}
+
+function Clear-ActivityLine {
+    if ($ui.Width -gt 0) {
+        Write-Host ("`r" + (' ' * $ui.Width) + "`r") -NoNewline
+        $ui.Width = 0
+    }
+}
+
+function Write-BuildBadge([string]$Label,[string]$Text,[string]$Color,[switch]$Live) {
+    $badge = ' {0,-5} ' -f $Label
+    if ($Live) {
+        if (!$ui.Live) { return }
+        # Do not wrap or clear earlier output, even when the console is resized.
+        try { $limit = [Console]::WindowWidth - $badge.Length - 2 } catch { $limit = 0 }
+        if ($limit -lt 40) { return }
+        if ($Text.Length -gt $limit) { $Text = $Text.Substring(0,$limit - 3) + '...' }
+        $padded = [math]::Min($limit,[math]::Max($ui.Width - $badge.Length - 1,$Text.Length))
+        $Text = $Text.PadRight($padded)
+        $ui.Width = $badge.Length + 1 + $Text.Length
+        Write-Host "`r" -NoNewline
+    } else { Clear-ActivityLine }
+    if ($ui.Live -and !$env:NO_COLOR) {
+        Write-Host $badge -BackgroundColor $Color -ForegroundColor White -NoNewline
+        Write-Host " $Text" -NoNewline:$Live
+    } else { Write-Host ("[{0,-5}] {1}" -f $Label,$Text) -NoNewline:$Live }
+}
+
+function Show-Activity([string]$Detail) {
+    if ($PSBoundParameters.ContainsKey('Detail')) { $ui.Detail = $Detail }
+    if (!$ui.Live -or !$ui.Timer) { return }
+    $text = '{0}/6 {1} {2}  {3}' -f $ui.Step,$ui.Name,(Format-Elapsed $ui.Timer.Elapsed),$ui.Detail
+    Write-BuildBadge 'RUN' $text DarkCyan -Live
+}
+
+function Start-BuildStep([int]$Number,[string]$Name,[string]$Detail='') {
+    $ui.Step = $Number
+    $ui.Name = $Name
+    $ui.Timer = [Diagnostics.Stopwatch]::StartNew()
+    Write-Status "STEP $Number  $Name  $Detail"
+    if ($ui.Live) { Show-Activity $Detail }
+    elseif ($Number -eq 3 -and $online) { Write-BuildBadge 'RUN' '3/6  Downloading models and license' DarkCyan }
+}
+
+function Complete-BuildStep([string]$Detail='', [string]$State='OK') {
+    $duration = Format-Elapsed $ui.Timer.Elapsed
+    $color = switch ($State) { 'FAIL' {'DarkRed'} 'CHECK' {'DarkYellow'} 'LOCAL' {'DarkBlue'} default {'DarkGreen'} }
+    $text = '{0}/6  {1,-17} {2}  {3}' -f $ui.Step,$ui.Name,$duration,$Detail
+    $ui.Timer = $null
+    Write-BuildBadge $State $text.TrimEnd() $color
+    if ($State -ne 'FAIL') { Write-Status "STEP $($ui.Step)  $State  $duration  $Detail" }
+}
+
+function Format-DownloadStatus($Meter,[int]$Files) {
+    $saved = if ($Files -eq 1) { '1 file saved' } else { "$Files files saved" }
+    if ($null -eq $Meter -or $null -eq $Meter.ReceivedBytes) {
+        return "$saved  |  RX unavailable"
+    }
+    $rx = if ($Meter.ReceivedBytes -lt 1MB) {
+        '{0:N0} KiB' -f ($Meter.ReceivedBytes/1KB)
+    } else { '{0:N1} MiB' -f ($Meter.ReceivedBytes/1MB) }
+    $rate = if ($null -eq $Meter.BytesPerSecond) { 'sampling' }
+            elseif (!$Meter.BytesPerSecond) { 'idle' }
+            elseif ($Meter.BytesPerSecond -lt 1MB) { '{0:N0} KiB/s' -f ($Meter.BytesPerSecond/1KB) }
+            else { '{0:N2} MiB/s' -f ($Meter.BytesPerSecond/1MB) }
+    return "RX $rx  $rate  $saved"
+}
+
+function Get-ModelFileCount([string]$Directory) {
+    return @(Get-ChildItem -LiteralPath $Directory -Recurse -File -Filter '*.tgz.encrypted' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt 0 }).Count
+}
+
+function Show-LicenseInfo([string]$Text) {
+    $ui.Expiry = Get-LicenseExpiry $Text
+    if ($ui.Expiry) {
+        $label = "Expires $($ui.Expiry)"
+        if ($ui.Expiry.Length -eq 19) { $label += ' (time zone not reported)' }
+        Write-BuildBadge 'LIC' $label DarkBlue
+    } else {
+        $label = 'Expiry unavailable in container log'
+        Write-BuildBadge 'LIC' $label DarkYellow
+    }
+    Write-Status "  License: $label"
+}
+
+function Get-LicenseExpiry([string]$Text) {
+    # Parse only the isolated host's expiry message. Never print raw Docker output.
+    # Slash dates use the host's US format, regardless of the Windows locale.
+    $pattern = '(?im)\bThis license will expire after[ \t]+' +
+        '(?<stamp>(?:[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})[ T][0-9]{1,2}:[0-9]{2}:[0-9]{2})' +
+        '(?:\.[0-9]{1,7})?(?<meridiem> (?:AM|PM))?' +
+        '(?:[ \t]*(?<zone>Z|UTC|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00)))?\.?[ \t]*\r?$'
+    $hits = [regex]::Matches($Text,$pattern)
+    if (!$hits.Count) { return '' }
+    $fields = $hits[$hits.Count-1].Groups
+    $stamp = ($fields['stamp'].Value -replace 'T',' ') + $fields['meridiem'].Value
+    $formats = [string[]]@('M/d/yyyy H:mm:ss','M/d/yyyy h:mm:ss tt','yyyy-MM-dd HH:mm:ss')
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $date = [datetime]::MinValue
+    if (![datetime]::TryParseExact($stamp,$formats,$culture,[Globalization.DateTimeStyles]::None,[ref]$date)) { return '' }
+    $result = $date.ToString('yyyy-MM-dd HH:mm:ss',$culture)
+    if ($fields['zone'].Success) { $result += ' ' + $fields['zone'].Value.ToUpperInvariant() }
+    return $result
+}
+
+# Observe only the downloader's Linux RX counters, including protocol overhead.
+# Do not use these bytes as the size of a model or an estimate of completion.
+function New-DownloadMeter([string]$DockerExe, [string]$Project, [string]$Service) {
+    if ($Project -cnotmatch '^[a-z0-9][a-z0-9_.-]*$' -or $Service -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$') { return }
+    [pscustomobject]@{
+        Exe=$DockerExe; Project=$Project; Service=$Service; ContainerId=''
+        Clock=[Diagnostics.Stopwatch]::StartNew(); Next=0; Started=0; SampleAt=0
+        Process=$null; Output=$null; Errors=$null; ReceivedBytes=$null; BytesPerSecond=$null
+    }
+}
+
+function Stop-DownloadMeter($Meter) {
+    if (!$Meter -or !$Meter.Process) { return }
+    # This process is only the short-lived local ps/exec probe, never Compose.
+    try { if (!$Meter.Process.HasExited) { $Meter.Process.Kill() } } catch {}
+    try { $Meter.Process.Dispose() } catch {}
+    $Meter.Process = $Meter.Output = $Meter.Errors = $null
+}
+
+function Update-DownloadMeter($Meter) {
+    if (!$Meter) { return }
+    $now = $Meter.Clock.Elapsed.TotalSeconds
+    try {
+        if (!$Meter.Process) {
+            if ($now -lt $Meter.Next) { return }
+            $info = New-Object Diagnostics.ProcessStartInfo
+            $info.FileName = $Meter.Exe
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            $info.EnvironmentVariables.Remove('TRANSLATOR_KEY')
+            $info.EnvironmentVariables.Remove('TRANSLATOR_ENDPOINT_URI')
+            if ($Meter.ContainerId) {
+                $info.Arguments = "exec $($Meter.ContainerId) cat /proc/net/dev"
+            } else {
+                $info.Arguments = "ps -q --no-trunc --filter label=com.docker.compose.project=$($Meter.Project) --filter label=com.docker.compose.service=$($Meter.Service)"
+            }
+            $Meter.Process = [Diagnostics.Process]::Start($info)
+            $Meter.Started = $now
+            $Meter.Output = $Meter.Process.StandardOutput.ReadToEndAsync()
+            $Meter.Errors = $Meter.Process.StandardError.ReadToEndAsync()
+            return
+        }
+        # Never wait on the child or either pipe inside the download watchdog.
+        if (!$Meter.Process.HasExited -or !$Meter.Output.IsCompleted -or !$Meter.Errors.IsCompleted) {
+            if ($now - $Meter.Started -lt 5) { return }
+            throw 'Probe timeout'
+        }
+        if ($Meter.Process.ExitCode -ne 0) { throw 'Probe failed' }
+        $data = $Meter.Output.GetAwaiter().GetResult().Trim()
+        Stop-DownloadMeter $Meter
+        if (!$Meter.ContainerId) {
+            if (!$data) { $Meter.Next = $now + 2; return }
+            if ($data -cnotmatch '^[0-9a-f]{64}$') { throw 'Expected exactly one running downloader' }
+            $Meter.ContainerId = $data
+            return
+        }
+        $rx = $null
+        foreach ($row in [regex]::Matches($data,'(?m)^[ \t]*([^:\s]+):[ \t]*(\d+)(?:[ \t]+\d+){15}[ \t]*\r?$')) {
+            if ($row.Groups[1].Value -ne 'lo') { $rx += [long]$row.Groups[2].Value }
+        }
+        if ($null -eq $rx) { throw 'No RX counters' }
+        $dt = $now - $Meter.SampleAt
+        $Meter.BytesPerSecond = $null
+        if ($null -ne $Meter.ReceivedBytes -and $rx -ge $Meter.ReceivedBytes -and $dt -gt 0) {
+            $Meter.BytesPerSecond = ($rx - $Meter.ReceivedBytes) / $dt
+        }
+        $Meter.ReceivedBytes = $rx
+        $Meter.SampleAt = $now
+        $Meter.Next = $now + 4
+    } catch {
+        Stop-DownloadMeter $Meter
+        $Meter.ContainerId = ''
+        $Meter.ReceivedBytes = $Meter.BytesPerSecond = $null
+        $Meter.Next = $now + 12
+    }
 }
 
 function New-Folder([string]$Path) {
@@ -130,6 +333,7 @@ function Invoke-Docker {
     $proc = New-Object Diagnostics.Process
     $proc.StartInfo = $pi
     $running = $false
+    $meter = $null
     try {
         if ($Download) {
             $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($script:TranslatorKey)
@@ -147,15 +351,35 @@ function Invoke-Docker {
             $proc.StandardInput.Close()
         }
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        $next = 30
+        $refreshAt = 0
+        if ($Download) {
+            $meter = New-DownloadMeter $dockerExe "$project-dl" $service
+            $diskAt = 0
+            $logAt = 30
+            $fileCount = 0
+        }
         while (!$proc.WaitForExit(500)) {
-            # Bound a stuck Compose client. This cannot change the service's model deadline.
+            $elapsed = $clock.Elapsed.TotalSeconds
             if ($Download -and $clock.Elapsed.TotalMinutes -ge $DownloadWatchdogMinutes) {
                 return [pscustomobject]@{ Code=124; Out=''; Text='Download watchdog timed out' }
             }
-            if ($Download -and $clock.Elapsed.TotalSeconds -ge $next) {
-                Write-Status ('  Attempt {0}: {1:N1} MiB on disk, {2:N0} s elapsed.' -f $attempt, ((Get-TreeBytes $modelsDir)/1MB), $clock.Elapsed.TotalSeconds)
-                $next += 30
+            if ($Download) {
+                Update-DownloadMeter $meter
+                if ($elapsed -ge $diskAt) {
+                    $fileCount = Get-ModelFileCount $modelsDir
+                    $diskAt = $elapsed + 4
+                }
+                $detail = Format-DownloadStatus $meter $fileCount
+                if ($elapsed -ge $logAt) {
+                    $disk = Get-TreeBytes $modelsDir
+                    $size = if ($disk -ge 1MB) { '{0:N1} MiB on disk' -f ($disk/1MB) } else { 'Awaiting first model file' }
+                    Write-Status ("  {0}  {1}  {2}" -f (Format-Elapsed $clock.Elapsed),$detail,$size)
+                    $logAt += 30
+                }
+            }
+            if ($elapsed -ge $refreshAt) {
+                if ($Download) { Show-Activity $detail } else { Show-Activity }
+                $refreshAt = $elapsed + 1
             }
         }
         $outText = $stdout.GetAwaiter().GetResult()
@@ -167,6 +391,7 @@ function Invoke-Docker {
         return [pscustomobject]@{ Code=$code; Out=$outText.Trim(); Text=($outText + [Environment]::NewLine + $errText) }
     } finally {
         $pi.EnvironmentVariables.Remove('TRANSLATOR_KEY')
+        if ($meter) { Stop-DownloadMeter $meter }
         if ($running -and !$proc.HasExited) { $proc.Kill() }
         $proc.Dispose()
     }
@@ -201,6 +426,7 @@ function Wait-Retry([string]$Reason, [string]$Text, [int]$Number) {
         }
     }
     if ($delay -gt 3600) { throw "Image retry interval $delay s exceeds one hour. Wait before starting a new download." }
+    Show-Activity "Retry in $delay s"
     Write-Status "  Temporary failure. Retry in $delay s."
     Start-Sleep -Seconds $delay
     return $true
@@ -241,6 +467,7 @@ function Get-SourceImage([string]$Tag) {
     $source = "$repository`:$Tag"
     if (!$UseLocalImage) {
         for ($i=1; $i -le $MaxAttempts; $i++) {
+            Show-Activity "Pulling image ($i/$MaxAttempts)"
             Write-Status "  Pull $source ($i/$MaxAttempts)"
             $r = Invoke-Docker @('pull',$source) -QuietFailure
             if (!$r.Code) { break }
@@ -263,21 +490,24 @@ function Test-ImageTar([string]$Path, [string]$Tag) {
     }
 }
 
-function Start-NewDownload {
-    # Only new builds reach this function. Never move, refresh or retry existing models.
+function Save-NewImage {
     if (!$online -or $localOnly) { throw 'Online build not requested.' }
-    Assert-Endpoint
     $id = Get-SourceImage $ImageTag
     $image = 'translator-offline:' + $id.Substring(7,12)
     $existing = Get-ImageId $image
     if ($existing -and $existing -cne $id) { throw 'Local tag conflict.' }
     if (!$existing) { $null = Invoke-Docker @('tag',$id,$image) }
     if ((Get-ImageId $image) -cne $id) { throw 'Image ID mismatch.' }
+    Show-Activity 'Saving image TAR'
     $imageTar = Join-Path $payload "archive/$tarName"
     $null = Invoke-Docker @('save','-o',"$imageTar.partial",$image)
     Test-ImageTar "$imageTar.partial" $image
     [IO.File]::Move("$imageTar.partial",$imageTar)
     Write-Record (Join-Path $sourceDir 'image.json') @{Id=$id; Sha256=(Get-Sha $imageTar)}
+}
+
+function Start-NewDownload {
+    if (!$online -or $localOnly) { throw 'Online build not requested.' }
     $modelsDir = Join-Path $payload 'azure-ai-translator/models'
     foreach ($folder in 'models','license','logs','output','hotfix') {
         New-Folder (Join-Path $payload "azure-ai-translator/$folder")
@@ -285,10 +515,10 @@ function Start-NewDownload {
     $downloadYaml = Join-Path $sourceDir 'download.yaml'
     $prefix = Get-ComposeArgs "$project-dl" $downloadYaml
     [IO.File]::WriteAllText($downloadYaml, (Get-DownloadYaml), $utf8)
-    $attempt = 1
-    Write-Status 'STEP 3  Download models and license.'
+    Write-Status '  Download models and license.'
     try {
         $r = Invoke-Docker ($prefix + @('up','--exit-code-from',$service,'--pull','never','--no-build')) -Download -QuietFailure
+        $ui.DownloadExit = $r.Code
         $reason = Get-Failure $r.Text $r.Code
         # Preserve only fixed diagnostic fields, never raw process output or credentials.
         $signals = [ordered]@{
@@ -307,7 +537,92 @@ function Start-NewDownload {
             }
             Write-Status '  Unclassified exit 255. Only complete files and a successful isolated test can qualify this build.'
         }
-    } finally { Stop-Project $prefix }
+    } finally {
+        Show-Activity 'Closing downloader'
+        Stop-Project $prefix
+    }
+}
+
+function Resolve-BuildLanguages([string[]]$Values) {
+    # Translator requires English. Never interpolate unvalidated input into Compose or URLs.
+    $codes = @('en')
+    foreach ($value in $Values) {
+        foreach ($raw in $value.Split(',')) {
+            $token = $raw.Trim()
+            if ($token -cnotmatch '^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?$') {
+                throw 'Use comma-separated Translator codes such as zh-Hant,ja,fr.'
+            }
+            $parts = $token.ToLowerInvariant().Split('-')
+            for ($j=1; $j -lt $parts.Length; $j++) {
+                $part = $parts[$j]
+                if ($part.Length -eq 4) { $parts[$j] = $part.Substring(0,1).ToUpperInvariant() + $part.Substring(1) }
+                else { $parts[$j] = $part.ToUpperInvariant() }
+            }
+            $code = $parts -join '-'
+            if ($code -eq 'zh') { throw 'Use zh-Hant for Traditional Chinese or zh-Hans for Simplified Chinese.' }
+            if ($code -notin $codes) { $codes += $code }
+        }
+    }
+    if ($codes.Count -lt 2) { throw 'Select at least one language in addition to English.' }
+    return $codes
+}
+
+function Read-BuildLanguages {
+    $options = @('zh-Hant','zh-Hans','ja','ko','fr','de','es','vi','th','id')
+    Write-BuildBadge 'LANG' 'Select languages  |  English (en) is always included' DarkCyan
+    Write-Host '  1  Traditional Chinese   zh-Hant      6  German       de'
+    Write-Host '  2  Simplified Chinese    zh-Hans      7  Spanish      es'
+    Write-Host '  3  Japanese              ja           8  Vietnamese   vi'
+    Write-Host '  4  Korean                ko           9  Thai         th'
+    Write-Host '  5  French                fr          10  Indonesian   id'
+    Write-Host '  Enter numbers or Translator codes, e.g. 1,3,4 or zh-Hant,ja,fr.'
+    while ($true) {
+        $answer = Read-Host '  Languages [Enter = en,zh-Hant]'
+        if ($null -eq $answer) { throw 'Language input unavailable. Specify -Languages explicitly.' }
+        if (!$answer.Trim()) { return @('en','zh-Hant') }
+        try {
+            $choices = foreach ($item in $answer -split ',') {
+                $key = $item.Trim()
+                if ($key -match '^(?:[1-9]|10)$') { $options[[int]$key - 1] } else { $key }
+            }
+            return Resolve-BuildLanguages $choices
+        } catch { Write-BuildBadge 'INPUT' $_.Exception.Message DarkYellow }
+    }
+}
+
+function Assert-TranslationRoutes($Routes,[string[]]$Codes) {
+    # API language codes are different from the internal model directory names.
+    $forward = @()
+    $reverse = @()
+    $all = @()
+    foreach ($route in $Routes) {
+        $from = $route.sourceLanguage
+        $to = $route.targetLanguage
+        $category = $route.category
+        if (!$from -or !$to -or !$category) { throw 'Incomplete Translator route.' }
+        $all += "$($from):$($to):$category"
+        if ($category -ne 'generalnn') { continue }
+        if ($from -eq 'en') { $forward += $to }
+        if ($to -eq 'en') { $reverse += $from }
+    }
+    foreach ($code in $Codes) {
+        if ($code -eq 'en') { continue }
+        $aliases = switch ($code) {
+            'zh-Hant' { 'zh-CHT','zh-Hant','zh-TW' }
+            'zh-Hans' { 'zh-CHS','zh-Hans','zh-CN' }
+            'pt'      { 'pt','pt-BR' }
+            default   { $code }
+        }
+        if (!@($aliases | Where-Object { $_ -in $forward -and $_ -in $reverse }).Count) {
+            throw "Missing translation routes for en <-> $code."
+        }
+    }
+    if ('zh-Hant' -in $Codes) {
+        foreach ($pair in 'zh-CHT-Hant:zh-CHT-Latn','zh-CHT-Latn:zh-CHT-Hant') {
+            if ("$($pair):generalnn_translit" -notin $all) { throw 'Missing Traditional Chinese transliteration route.' }
+        }
+        if ($Codes.Count -eq 2 -and $all.Count -ne 4) { throw 'Expected four en/zh-Hant routes.' }
+    }
 }
 
 function Get-DownloadYaml {
@@ -321,7 +636,7 @@ services:
       EULA: accept
       apikey: "${TRANSLATOR_KEY:-}"
       billing: "${TRANSLATOR_ENDPOINT_URI:-}"
-      Languages: zh-Hant,en
+      Languages: "__LANGUAGES__"
       MODEL_PATH: /usr/local/models
       GENERATEHOTFIXTEMPLATE: "false"
       DOWNLOADLICENSE: "true"
@@ -337,7 +652,7 @@ services:
       - ./azure-ai-translator/logs:/logs
       - ./azure-ai-translator/output:/output
       - ./azure-ai-translator/license:/license
-'@ -replace '__IMAGE__', $image
+'@ -replace '__IMAGE__', $image -replace '__LANGUAGES__', ($buildLanguages -join ',')
 }
 
 function Get-RuntimeYaml($Settings, [switch]$TestMode) {
@@ -433,7 +748,7 @@ function Get-SourceModels([string]$Source) {
     if ($candidates.Count -ne 1 -or $files.Count -ne 3) { throw 'Missing or ambiguous generated configuration. Cannot recover safely.' }
     $envFile = $candidates[0]
     $lines = @([IO.File]::ReadAllLines($envFile.FullName, $utf8) | Where-Object { $_.Trim() })
-    if ($lines.Count -ne 2 -or $lines[0] -cnotmatch '^\s*(?:export\s+)?MODELS\s*=\s*([/a-z0-9_, \t]+)\s*$') {
+    if ($lines.Count -ne 2 -or $lines[0] -cnotmatch '^\s*(?:export\s+)?MODELS\s*=\s*([/a-zA-Z0-9_, \t-]+)\s*$') {
         throw 'Invalid MODELS definition.'
     }
     $paths = @(($Matches[1].Trim() -replace ',\s*$','') -split '\s*,\s*')
@@ -444,9 +759,7 @@ function Get-SourceModels([string]$Source) {
     $configName = $Matches[2]
     if ($envFile.Name -ceq $configName -or !$files.Contains("$modelBase/Config/$configName")) { throw 'Referenced JSON config is missing.' }
     $routes = @(Read-Record (Join-Path $configDir $configName))
-    $required = @('zh-CHT:en:generalnn','en:zh-CHT:generalnn','zh-CHT-Hant:zh-CHT-Latn:generalnn_translit','zh-CHT-Latn:zh-CHT-Hant:generalnn_translit')
-    $actual = @($routes | ForEach-Object { "$($_.sourceLanguage):$($_.targetLanguage):$($_.category)" })
-    if ($actual.Count -ne 4 -or (Compare-Object $required $actual -CaseSensitive)) { throw 'Translator routes do not cover both directions and both transliterations.' }
+    Assert-TranslationRoutes $routes $buildLanguages
     $aliasNames = @{'current'=$configName; 'current.env'=$envFile.Name}
     foreach ($alias in $aliasNames.Keys) {
         $target = $aliasNames[$alias]
@@ -458,17 +771,26 @@ function Get-SourceModels([string]$Source) {
     }
     $pairs = @()
     foreach ($path in $paths) {
-        if ($path -cnotmatch '^/usr/local/models/((cht_enu|enu_cht)_(generalnn(?:_translit)?)_[0-9]{10})/?$') {
+        if ($path -cnotmatch '^/usr/local/models/([a-zA-Z0-9][a-zA-Z0-9_-]{1,127})/?$') {
             throw 'Invalid or unsupported model path.'
         }
         $name = $Matches[1]
-        $pair = $Matches[2]
-        $domain = $Matches[3]
-        $pairs += "$pair/$domain"
         $folder = Join-Path $dir $name
         Assert-Plain $folder -Folder
-        $parts = $pair.Split('_')
-        $manifestName = "$($parts[0]).$($parts[1]).$domain.manifest.json"
+        $manifests = @(Get-ChildItem -LiteralPath $folder -File -Force -Filter '*.manifest.json')
+        if ($manifests.Count -ne 1) { throw "Expected one manifest for $name." }
+        $manifestName = $manifests[0].Name
+        if ($manifestName -cnotmatch '^([a-zA-Z0-9-]+)\.([a-zA-Z0-9-]+)\.([a-zA-Z0-9_-]+)\.manifest\.json$') {
+            throw "Invalid manifest name for $name."
+        }
+        $parts = @($Matches[1],$Matches[2])
+        $domain = $Matches[3]
+        $pair = $parts -join '_'
+        $prefix = [regex]::Escape("$($pair)_$($domain)_")
+        if ($name -cnotmatch "^$prefix[0-9]{10}$" -or "$pair/$domain" -in $pairs) {
+            throw "Invalid or duplicate model group $name."
+        }
+        $pairs += "$pair/$domain"
         foreach ($member in @($manifestName,"$name.tgz.encrypted")) {
             Assert-Plain (Join-Path $folder $member)
             $key = "$modelBase/$name/$member"
@@ -480,7 +802,19 @@ function Get-SourceModels([string]$Source) {
             throw "Invalid manifest for $name."
         }
     }
-    if ($pairs.Count -ne 4 -or @($pairs | Sort-Object -Unique).Count -ne 4) { throw 'Need four distinct en/zh-Hant model groups.' }
+    # Check local model direction pairs without deriving a vendor model name from an API code.
+    $toEnglish = @($pairs | Where-Object { $_ -match '^[a-zA-Z0-9-]+_enu/generalnn$' })
+    if ($toEnglish.Count -lt ($buildLanguages.Count - 1)) { throw 'Missing English translation model groups.' }
+    foreach ($item in $toEnglish) {
+        $lang = $item.Split('_')[0]
+        if ("enu_$lang/generalnn" -notin $pairs) { throw "No reverse model for $lang." }
+    }
+    if ('zh-Hant' -in $buildLanguages) {
+        foreach ($required in 'cht_enu/generalnn','enu_cht/generalnn','cht_enu/generalnn_translit','enu_cht/generalnn_translit') {
+            if ($required -cnotin $pairs) { throw "Missing Traditional Chinese model $required." }
+        }
+        if ($buildLanguages.Count -eq 2 -and $pairs.Count -ne 4) { throw 'Expected four en/zh-Hant model groups.' }
+    }
     return [pscustomobject]@{
         Settings=[pscustomobject]@{Models=($paths -join ','); Config=$config}
         Map=$files
@@ -530,7 +864,8 @@ function Stage-LocalFiles {
     if (Test-Path -LiteralPath $checkpointPath) {
         Assert-Plain $checkpointPath
         $saved = Read-Record $checkpointPath
-        if ($saved.Id -cne $imageId -or $saved.ImageSha256 -cne $imageHash -or
+        if (($saved.Languages -and ($saved.Languages -join ',') -cne ($buildLanguages -join ',')) -or
+            $saved.Id -cne $imageId -or $saved.ImageSha256 -cne $imageHash -or
             $saved.Settings.Models -cne $plan.Settings.Models -or $saved.Settings.Config -cne $plan.Settings.Config) {
             throw 'Recovery checkpoint mismatch.'
         }
@@ -538,7 +873,7 @@ function Stage-LocalFiles {
         Write-Status '  Local checkpoint matches all input hashes. Rechecking runtime before packaging.'
     }
     Assert-SameFiles $files @(Get-ModelInventory)
-    return [pscustomobject]@{ Id=$imageId; ImageSha256=$imageHash; Settings=$plan.Settings; Files=@($files | Sort-Object) }
+    return [pscustomobject]@{ Id=$imageId; ImageSha256=$imageHash; Languages=@($buildLanguages); Settings=$plan.Settings; Files=@($files | Sort-Object) }
 }
 
 function Get-Inventory([string]$Directory, [string[]]$Members) {
@@ -595,6 +930,7 @@ function Test-Translation([string]$From,[string]$To,[string]$Sample) {
     })
     if (!$translated.Count) { throw "Translation failed: $From -> $To." }
     Write-Status "  HTTP 200 translation $From -> $To : $($translated[0].text)"
+    return $translated[0].text
 }
 
 function Test-Transliteration([string]$From,[string]$To,[string]$Sample) {
@@ -629,6 +965,7 @@ function Test-Offline($Settings) {
         if ($identity -cne "$imageId none") { throw 'Test requires the pinned image and network_mode none.' }
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
+            Show-Activity 'Waiting for /ready'
             $state = (Invoke-Docker @('inspect','--format','{{.State.Status}} {{.State.ExitCode}}',$cid)).Out
             if ($state -ne 'running 0') { throw "Test container stopped ($state)." }
             try {
@@ -640,12 +977,27 @@ function Test-Offline($Settings) {
         Write-Status '  HTTP 200 /ready. Pinned image, no external network, model and license mounts read-only.'
         $logs = (Invoke-Docker @('logs',$cid) -QuietFailure).Text
         if ($logs -match 'Valid license file found') { Write-Status '  Valid license file found.' }
+        Show-LicenseInfo $logs
+        Show-Activity 'Testing translation and transliteration'
         if ($logs -match 'Starting model download') { throw 'Unexpected attempt to start a download.' }
-        Test-Translation 'en' 'zh-Hant' 'Good morning, how are you today?'
-        Test-Translation 'zh-Hant' 'en' ('"\u65e9\u5b89\uff0c\u4eca\u5929\u904e\u5f97\u597d\u55ce\uff1f"' | ConvertFrom-Json)
-        Test-Transliteration 'Hant' 'Latn' ('"\u65e9\u5b89"' | ConvertFrom-Json)
-        Test-Transliteration 'Latn' 'Hant' ('"Z\u01ceo \u0101n"' | ConvertFrom-Json)
-    } finally { Stop-Project $prefix }
+        $ui.Checks = 1
+        foreach ($code in $buildLanguages) {
+            if ($code -eq 'en') { continue }
+            Show-Activity "Testing en <-> $code"
+            $sample = Test-Translation 'en' $code 'Good morning, how are you today?'
+            $null = Test-Translation $code 'en' $sample
+            $ui.Checks += 2
+        }
+        if ('zh-Hant' -in $buildLanguages) {
+            Show-Activity 'Testing Traditional Chinese transliteration'
+            Test-Transliteration 'Hant' 'Latn' ('"\u65e9\u5b89"' | ConvertFrom-Json)
+            Test-Transliteration 'Latn' 'Hant' ('"Z\u01ceo \u0101n"' | ConvertFrom-Json)
+            $ui.Checks += 2
+        }
+    } finally {
+        Show-Activity 'Stopping isolated container'
+        Stop-Project $prefix
+    }
 }
 
 function Publish-Package($Checkpoint) {
@@ -663,11 +1015,15 @@ function Publish-Package($Checkpoint) {
             $sum = $specificSum
         }
     }
+    $ui.Archive = $destination
+    $ui.Sum = $sum
     if (Test-Path -LiteralPath $destination) {
+        Show-Activity 'Verifying existing package'
         Assert-Plain $destination
         Assert-Plain $sum
         $digest = Get-Sha $destination
         if ([IO.File]::ReadAllText($sum).Trim() -cne "$digest  $packageName") { throw 'Existing package checksum mismatch.' }
+        $ui.Digest = $digest
         Write-Status "  Existing archive verified against $sum. No overwrite."
         return
     }
@@ -678,7 +1034,9 @@ function Publish-Package($Checkpoint) {
     Assert-Free ([long](2.05 * (Get-TreeBytes $payload)) + 256MB)
     Assert-SameFiles $expected @(Get-Inventory $payload $members)
     New-Folder $verify
+    Show-Activity 'Compressing archive'
     Invoke-Tar (@('-czf',$tempFile,'--options','gzip:compression-level=1','-C',$payload) + $members)
+    Show-Activity 'Extracting and comparing SHA-256'
     Write-Status '  Checking full extraction and comparing SHA256 for every file.'
     Invoke-Tar @('-xzf',$tempFile,'-C',$verify)
     Assert-SameFiles $expected @(Get-Inventory $verify @('.'))
@@ -691,12 +1049,26 @@ function Publish-Package($Checkpoint) {
         [IO.File]::Move($destination,$tempFile)
         throw
     }
+    $ui.Digest = $digest
     Write-Status "  Package: $destination"
     Write-Status "  SHA256:  $digest"
     Write-Status "  Checksum file: $sum"
 }
 
 try {
+    $mode = if ($online) { 'New build' } else { 'Local recovery' }
+    Write-Host ''
+    Write-BuildBadge 'BUILD' "Translator Offline Package   v$version   |   $mode" DarkBlue
+    Write-Host "        $buildId"
+    Write-Host ''
+    if ($online) {
+        if ($PSBoundParameters.ContainsKey('Languages')) {
+            $buildLanguages = @(Resolve-BuildLanguages $Languages)
+        } elseif (!$Endpoint -or !$TranslatorKey) {
+            $buildLanguages = @(Read-BuildLanguages)
+        }
+    }
+    Start-BuildStep 1 'Environment' 'Checking Docker and disk space'
     $root = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildRoot))
     if ($root -notmatch '^[a-zA-Z]:\\') { throw 'Use a local Windows drive.' }
     $workRoot = Join-Path $root '.translator-v2'
@@ -714,26 +1086,40 @@ try {
     if (Get-ChildItem -LiteralPath $runDir -Force -Recurse -Attributes ReparsePoint | Select-Object -First 1) {
         throw 'Unexpected links in local staging area.'
     }
-    $logPath = Join-Path $archiveDir "log-local-$buildId.log"
-    if (Test-Path -LiteralPath $logPath) { Assert-Plain $logPath }
+    $logFile = Join-Path $archiveDir "log-local-$buildId.log"
+    if (Test-Path -LiteralPath $logFile) { Assert-Plain $logFile }
+    $logPath = $logFile
     Write-Status "Translator Offline Package Builder v$version  |  Build $buildId"
+    Write-Status 'STEP 1  Environment'
     if ($online) {
         if (Test-Path -LiteralPath $sourceDir) { throw 'New build ID already exists.' }
         foreach ($dir in $sourceDir,$sourcePayload,(Join-Path $sourcePayload 'archive')) { New-Folder $dir }
-        Write-Record $marker @{Version=$version; BuildId=$buildId; SourceTag=$ImageTag}
+        Write-Record $marker @{Version=$version; BuildId=$buildId; SourceTag=$ImageTag; Languages=@($buildLanguages)}
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
     if ($meta.Version -notin @('2.0.0','2.0.1-local',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($null -ne $meta.PSObject.Properties['Languages']) {
+        $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
+    }
+    $languageList = $buildLanguages -join ', '
+    Write-Status "  Languages: $languageList"
+    Write-BuildBadge 'LANG' $languageList DarkBlue
+    Show-Activity 'Checking Docker and disk space'
     $payload = $sourcePayload
     $dockerExe = (Get-Command docker.exe -CommandType Application | Select-Object -First 1).Source
     $tarExe = (Get-Command tar.exe -CommandType Application | Select-Object -First 1).Source
     Assert-Free ($MinFreeGB * 1GB)
     if ((Invoke-Docker @('info','--format','{{.OSType}}')).Out -ne 'linux') { throw 'Linux containers required.' }
     $null = Invoke-Docker @('compose','version')
-    if ($online) { Start-NewDownload }
-    $localOnly = $true
-    Write-Status 'STEP 1-2  Local-only verification. No endpoint, pull, license or model download.'
+    if ($online) {
+        Clear-ActivityLine
+        Assert-Endpoint
+    }
+    Complete-BuildStep 'Docker, Compose, tar'
+    Start-BuildStep 2 'Image & TAR' 'Checking image'
+    if ($online) { Save-NewImage }
+    Show-Activity 'Checking SHA-256'
     $imageRecord = Join-Path $sourceDir 'image.json'
     Assert-Plain $imageRecord
     $savedImage = Read-Record $imageRecord
@@ -753,6 +1139,19 @@ try {
     }
     if ((Get-ImageId $image) -cne $imageId) { throw 'Local image ID mismatch. No pull allowed.' }
     Write-Status "  Image and TAR verified for $image."
+    Complete-BuildStep $image
+    Start-BuildStep 3 'Models' 'Preparing files'
+    if ($online) {
+        Start-NewDownload
+        $count = Get-ModelFileCount (Join-Path $sourcePayload 'azure-ai-translator/models')
+        if ($ui.DownloadExit -eq 255) {
+            Complete-BuildStep "Exit 255, $count files found. Verifying offline." 'CHECK'
+        } else { Complete-BuildStep "$count files found" }
+    } else {
+        Complete-BuildStep 'Using existing files' 'LOCAL'
+    }
+    $localOnly = $true
+    Start-BuildStep 4 'File validation' 'Checking model files, config and license'
     $payload = Join-Path $runDir 'package'
     $runtimeYaml = Join-Path $payload "archive/$yamlName"
     $checkpointPath = Join-Path $runDir 'models.json'
@@ -761,30 +1160,42 @@ try {
         New-Folder (Join-Path $payload $sub)
     }
     Copy-Verified $originalTar (Join-Path $payload "archive/$tarName") $imageHash
-    Write-Status 'STEP 3-4  Verify the local manifests, encrypted models, license and generated config.'
     $checkpoint = Stage-LocalFiles
     Write-Status "  MODELS=$($checkpoint.Settings.Models)"
     Write-Status "  TRANSLATORSYSTEMCONFIG=$($checkpoint.Settings.Config)"
-    Write-Status 'STEP 5  Test isolated container with translation and transliteration in both directions.'
+    $modelCount = ($checkpoint.Settings.Models -split ',').Count
+    Complete-BuildStep "$modelCount models, config, license"
+    Start-BuildStep 5 'Offline service' 'Starting isolated container'
     Test-Offline $checkpoint.Settings
     Assert-SameFiles $checkpoint.Files @(Get-ModelInventory)
     if (![IO.File]::Exists($checkpointPath)) {
         Write-Record $checkpointPath $checkpoint
         Write-Status '  Runtime verified. Local checkpoint committed.'
     }
-    Write-Status 'STEP 6  Build, extract and verify delivery archive.'
+    Complete-BuildStep "$($ui.Checks) checks passed, container removed"
+    Start-BuildStep 6 'Package' 'Checking inputs'
     Publish-Package $checkpoint
+    Complete-BuildStep 'SHA-256 verified'
     $success = $true
     Write-Status 'SUCCESS. Original download and local verification workspace retained.'
+    Write-Host ''
+    Write-BuildBadge 'READY' ("Package verified in " + (Format-Elapsed $ui.BuildTimer.Elapsed)) DarkGreen
+    Write-Host "  Package    $($ui.Archive)"
+    Write-Host "  Checksums  $($ui.Sum)"
+    Write-Host "  SHA-256    $($ui.Digest)"
+    Write-Host "  Image      $image (kept in Docker)"
 } catch {
     $message = $_.Exception.Message
-    Write-Host "ERROR: $message" -ForegroundColor Red
+    if ($ui.Timer) { Complete-BuildStep 'Stopped' 'FAIL' }
+    Write-BuildBadge 'ERROR' $message DarkRed
     if ($logPath) {
         try { [IO.File]::AppendAllText($logPath, "FAILED: $message" + [Environment]::NewLine, $utf8) } catch {}
     }
     Write-Host "No automatic retry. Local-only recovery: -RecoverLocal $buildId with the same -BuildRoot."
 } finally {
     if ($null -ne $lock) { $lock.Dispose() }
-    Write-Host ('Elapsed: {0:N0} seconds' -f ((Get-Date) - $started).TotalSeconds)
+    Clear-ActivityLine
+    if ($logPath) { Write-Host "  Log        $logPath" }
+    Write-Host ''
 }
 if (!$success) { exit 1 }
