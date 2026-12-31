@@ -7,7 +7,8 @@ Build or recover an Azure AI Translator offline package on Windows.
 -Resume is also local-only. Neither mode uses keys, endpoint checks or pull.
 Missing, ambiguous or changed input stops the build and preserves the workspace.
 New builds prompt for languages, endpoint and key. English is always included.
-After successful offline tests and package verification, clean up the unused
+After verification, save package-info-<Build ID>.txt with the image, models and
+license dates in archive. Only then clean up the unused
 Docker image and this build's original and local working directories only.
 Packages, checksums and logs stay in archive. -UseLocalImage keeps the source tag.
 .PARAMETER Languages
@@ -55,7 +56,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$version = '2.0.3'
+$version = '2.0.4'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
 $tarName = 'oci-azure-translator-text-translation.tar'
@@ -68,7 +69,7 @@ if ($online) { $buildId = (Get-Date -Format 'yyyyMMdd_HHmmss_') + [guid]::NewGui
 $project = 'tr' + $buildId.ToLowerInvariant()
 $logPath = $null
 $lock = $null
-$published = @{Package=$null; Checksum=$null}
+$published = @{Package=$null; Checksum=$null; Report=$null}
 $success = $false
 $localOnly = !$online
 $buildLanguages = @('en','zh-Hant')
@@ -77,7 +78,7 @@ $buildLanguages = @('en','zh-Hant')
 $ui = @{
     Live=$false; Width=0; Step=0; Name=''; Timer=$null; Detail=''
     BuildTimer=[Diagnostics.Stopwatch]::StartNew()
-    DownloadExit=$null; Expiry=''; Archive=''; Sum=''; Digest=''
+    DownloadExit=$null; ValidFrom=''; Expiry=''; Archive=''; Sum=''; Digest=''; Report=''
 }
 try { $ui.Live = $Host.Name -eq 'ConsoleHost' -and ![Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 72 } catch {}
 
@@ -164,6 +165,7 @@ function Get-ModelFileCount([string]$Directory) {
 }
 
 function Show-LicenseInfo([string]$Text) {
+    $ui.ValidFrom = Get-LicenseDate $Text -Start
     $ui.Expiry = Get-LicenseExpiry $Text
     if ($ui.Expiry) {
         $label = "Expires $($ui.Expiry)"
@@ -176,24 +178,33 @@ function Show-LicenseInfo([string]$Text) {
     Write-Status "  License: $label"
 }
 
-function Get-LicenseExpiry([string]$Text) {
-    # Parse only the isolated host's expiry message. Never print raw Docker output.
-    # Slash dates use the host's US format, regardless of the Windows locale.
-    $pattern = '(?im)\bThis license will expire after[ \t]+' +
-        '(?<stamp>(?:[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})[ T][0-9]{1,2}:[0-9]{2}:[0-9]{2})' +
+function Get-LicenseDate([string]$Text, [switch]$Start) {
+    # Use only explicit validity messages. A file date or a successful test is not
+    # the license start date. Slash dates follow the container's US format.
+    $range = '(?im)\blicense (?:is )?valid from ([^\r\n]{1,48}?) (?:to|through|until) '
+    $Text = $Text -replace $range, ('License valid from $1' + [Environment]::NewLine + 'License valid until ')
+    $prefix = if ($Start) { 'valid from|start date|effective from' }
+              else { 'will expire after|expires(?: on| at| after)?|valid until|expiration date|expiry date' }
+    $pattern = '(?im)\blicense (?:is )?(?:' + $prefix + ')[ \t]*[:=]?[ \t]+' +
+        '(?<stamp>(?:[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})(?:[ T][0-9]{1,2}:[0-9]{2}:[0-9]{2})?)' +
         '(?:\.[0-9]{1,7})?(?<meridiem> (?:AM|PM))?' +
         '(?:[ \t]*(?<zone>Z|UTC|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00)))?\.?[ \t]*\r?$'
     $hits = [regex]::Matches($Text,$pattern)
     if (!$hits.Count) { return '' }
     $fields = $hits[$hits.Count-1].Groups
     $stamp = ($fields['stamp'].Value -replace 'T',' ') + $fields['meridiem'].Value
-    $formats = [string[]]@('M/d/yyyy H:mm:ss','M/d/yyyy h:mm:ss tt','yyyy-MM-dd HH:mm:ss')
+    $formats = [string[]]@('M/d/yyyy H:mm:ss','M/d/yyyy h:mm:ss tt','yyyy-MM-dd HH:mm:ss','M/d/yyyy','yyyy-MM-dd')
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $date = [datetime]::MinValue
     if (![datetime]::TryParseExact($stamp,$formats,$culture,[Globalization.DateTimeStyles]::None,[ref]$date)) { return '' }
-    $result = $date.ToString('yyyy-MM-dd HH:mm:ss',$culture)
+    $format = if ($stamp.Contains(':')) { 'yyyy-MM-dd HH:mm:ss' } else { 'yyyy-MM-dd' }
+    $result = $date.ToString($format,$culture)
     if ($fields['zone'].Success) { $result += ' ' + $fields['zone'].Value.ToUpperInvariant() }
     return $result
+}
+
+function Get-LicenseExpiry([string]$Text) {
+    return Get-LicenseDate $Text
 }
 
 # Observe only the downloader's Linux RX counters, including protocol overhead.
@@ -484,7 +495,37 @@ function Get-SourceImage([string]$Tag) {
     return $id
 }
 
-function Test-ImageTar([string]$Path, [string]$Tag) {
+function Get-ReportVersion($Value) {
+    # Allow short version identifiers only. Never include raw labels or manifests.
+    if (($Value -is [string] -or $Value -is [int] -or $Value -is [long]) -and
+        [string]$Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z') { return [string]$Value }
+    return 'Not reported'
+}
+
+function Get-ImageReportInfo([string]$Path, $Entries, [string]$Tag) {
+    $info = @{ Build='Not reported'; Version='Not reported'; Platform='Not reported' }
+    # Read only the config referenced by the selected image in the verified TAR.
+    $matching = @($Entries | Where-Object { $Tag -cin $_.RepoTags -or "docker.io/library/$Tag" -cin $_.RepoTags })
+    if ($matching.Count -ne 1) { return $info }
+    $member = $matching[0].Config
+    if ($member -isnot [string] -or $member -cnotmatch '^(blobs/sha256/[a-f0-9]{64}|[a-f0-9]{64}\.json)\z') {
+        return $info
+    }
+    try {
+        $config = ((Invoke-Tar @('-xOf',$Path,$member)) -join '') | ConvertFrom-Json
+        $labels = $config.config.Labels
+        $info.Build = Get-ReportVersion $labels.'com.visualstudio.machinetranslation.image.build.buildnumber'
+        $info.Version = Get-ReportVersion $labels.'org.opencontainers.image.version'
+        if ($config.os -cmatch '^[a-z0-9]{1,20}\z' -and $config.architecture -cmatch '^[a-z0-9_]{1,20}\z') {
+            $info.Platform = "$($config.os)/$($config.architecture)"
+        }
+    } catch {
+        Write-Status '  Image version labels unavailable. The verified image ID is recorded.'
+    }
+    return $info
+}
+
+function Test-ImageTar([string]$Path, [string]$Tag, [switch]$ReadBuildInfo) {
     $entries = @(Invoke-Tar @('-tf',$Path))
     if ($entries -notcontains 'manifest.json') { throw 'Missing Docker image manifest.' }
     $manifest = ((Invoke-Tar @('-xOf',$Path,'manifest.json')) -join '') | ConvertFrom-Json
@@ -492,6 +533,7 @@ function Test-ImageTar([string]$Path, [string]$Tag) {
     if ($tags -notcontains $Tag -and $tags -notcontains "docker.io/library/$Tag") {
         throw "Docker archive does not contain $Tag."
     }
+    if ($ReadBuildInfo) { return Get-ImageReportInfo $Path $manifest $Tag }
 }
 
 function Save-NewImage {
@@ -774,6 +816,7 @@ function Get-SourceModels([string]$Source) {
         $files["$modelBase/Config/$alias"] = "$modelBase/Config/$target"
     }
     $pairs = @()
+    $modelInfo = @()
     foreach ($path in $paths) {
         if ($path -cnotmatch '^/usr/local/models/([a-zA-Z0-9][a-zA-Z0-9_-]{1,127})/?$') {
             throw 'Invalid or unsupported model path.'
@@ -805,6 +848,14 @@ function Get-SourceModels([string]$Source) {
             $manifest.Domain -cne $domain -or !@($manifest.FileInfo | Where-Object { $_.SizeInbytes -gt 0 -and $_.Name -like '*.bin' }).Count) {
             throw "Invalid manifest for $name."
         }
+        $declared = Get-ReportVersion $manifest.ModelVersion
+        if ($declared -eq 'Not reported') { $declared = Get-ReportVersion $manifest.Version }
+        $modelInfo += [pscustomobject]@{
+            From=$parts[0]; To=$parts[1]; Domain=$domain; Folder=$name
+            Code=$name.Substring($name.Length - 10); Version=$declared
+            TrainingBinaryVersion=(Get-ReportVersion $manifest.TrainingBinaryVersion)
+            TrainingID=(Get-ReportVersion $manifest.TrainingID)
+        }
     }
     # Check local model direction pairs without deriving a vendor model name from an API code.
     $toEnglish = @($pairs | Where-Object { $_ -match '^[a-zA-Z0-9-]+_enu/generalnn$' })
@@ -822,6 +873,7 @@ function Get-SourceModels([string]$Source) {
     return [pscustomobject]@{
         Settings=[pscustomobject]@{Models=($paths -join ','); Config=$config}
         Map=$files
+        ModelInfo=$modelInfo
     }
 }
 
@@ -877,7 +929,7 @@ function Stage-LocalFiles {
         Write-Status '  Local checkpoint matches all input hashes. Rechecking runtime before packaging.'
     }
     Assert-SameFiles $files @(Get-ModelInventory)
-    return [pscustomobject]@{ Id=$imageId; ImageSha256=$imageHash; Languages=@($buildLanguages); Settings=$plan.Settings; Files=@($files | Sort-Object) }
+    return [pscustomobject]@{ Id=$imageId; ImageSha256=$imageHash; Languages=@($buildLanguages); Settings=$plan.Settings; ModelInfo=$plan.ModelInfo; Files=@($files | Sort-Object) }
 }
 
 function Get-Inventory([string]$Directory, [string[]]$Members) {
@@ -1078,6 +1130,77 @@ function Publish-Package($Checkpoint) {
     Write-Status "  Checksum file: $sum"
 }
 
+function Format-ReportDate([string]$Value) {
+    if (!$Value) { return 'Not reported' }
+    if ($Value.Length -eq 19) { return "$Value (time zone not reported)" }
+    return $Value
+}
+
+function New-PackageReportText($Checkpoint, $ImageInfo) {
+    $source = 'Not reported'
+    if ($meta.SourceTag -is [string] -and $meta.SourceTag -cmatch '^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z') {
+        $source = "$($repository):$($meta.SourceTag)"
+    }
+    $lines = @(
+        'Azure AI Translator | Offline package'
+        '====================================='
+        "Build ID           $buildId"
+        "Initial builder    v$($meta.Version)"
+        "Report generator   v$version"
+        "Languages          $($buildLanguages -join ', ')"
+        "Package            $([IO.Path]::GetFileName($ui.Archive))"
+        "Package SHA-256    $($ui.Digest)"
+        ''
+        '[License]'
+        "Valid from         $(Format-ReportDate $ui.ValidFrom)"
+        "Expires            $(Format-ReportDate $ui.Expiry)"
+        'Offline API test   Passed'
+        'Dates are from the container log. Not reported means the date was unavailable.'
+        ''
+        '[Container image]'
+        "Source             $source"
+        "Image build        $($ImageInfo.Build)"
+        if ($ImageInfo.Version -ne 'Not reported') { "OCI version        $($ImageInfo.Version)" }
+        "Platform           $($ImageInfo.Platform)"
+        "Offline tag        $image"
+        "Image ID           $imageId"
+        "Image TAR SHA-256  $imageHash"
+        ''
+        "[Models] $($Checkpoint.ModelInfo.Count)"
+        foreach ($model in $Checkpoint.ModelInfo) {
+            ''
+            "$($model.From) -> $($model.To)  |  $($model.Domain)"
+            "  Model folder       $($model.Folder)"
+            "  Version code       $($model.Code)"
+            if ($model.Version -ne 'Not reported') { "  Manifest version   $($model.Version)" }
+            "  Training binary    $($model.TrainingBinaryVersion)"
+            "  Training ID        $($model.TrainingID)"
+        }
+    )
+    # Keep the report deterministic so a retry can reuse an identical file.
+    return ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+}
+
+function Publish-PackageReport($Checkpoint, $ImageInfo) {
+    if (!$published.Package.CanRead -or !$published.Checksum.CanRead -or $ui.Digest -cnotmatch '^[0-9a-f]{64}\z') {
+        throw 'Report requires a verified package and checksum.'
+    }
+    $text = New-PackageReportText $Checkpoint $ImageInfo
+    $report = Join-Path $archiveDir "package-info-$buildId.txt"
+    if (!(Test-Path -LiteralPath $report)) {
+        $temp = Join-Path $runDir ('report-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [IO.File]::WriteAllText($temp, $text, $utf8)
+        [IO.File]::Move($temp, $report)
+    }
+    Assert-Plain $report
+    $published.Report = [IO.File]::OpenRead($report)
+    if ([IO.File]::ReadAllText($report, $utf8) -cne $text) {
+        throw "Package report conflict. Existing file retained: $report"
+    }
+    $ui.Report = $report
+    Write-Status "  Package report: $report"
+}
+
 function Assert-CleanupDirectory([string]$Path) {
     # Also reject redirected ancestors above the build root.
     for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
@@ -1109,7 +1232,7 @@ function Get-WorkspaceRemovalPlan([string]$Path, [string[]]$AllowedLinks) {
 }
 
 function Remove-VerifiedBuildWorkspace {
-    if (!$success -or !$lock.CanWrite -or !$published.Package.CanRead -or !$published.Checksum.CanRead -or
+    if (!$success -or !$lock.CanWrite -or !$published.Package.CanRead -or !$published.Checksum.CanRead -or !$published.Report.CanRead -or
         $ui.Digest -cnotmatch '^[0-9a-f]{64}\z' -or
         $buildId -cnotmatch '^[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\z') {
         throw 'Workspace cleanup requires a locked, verified build.'
@@ -1121,6 +1244,7 @@ function Remove-VerifiedBuildWorkspace {
     $name = "package-azure-ai-translator-container-$buildId.tar.gz"
     if ($workRoot -cne $base -or $sourceDir -cne $original -or $runDir -cne $staging -or
         $published.Package.Name -ine $ui.Archive -or $published.Checksum.Name -ine $ui.Sum -or
+        $published.Report.Name -ine (Join-Path $output "package-info-$buildId.txt") -or
         $ui.Archive -cne (Join-Path $output $name) -or
         $ui.Sum -cnotin @((Join-Path $output 'SHA256SUMS.txt'), (Join-Path $output "SHA256SUMS-$buildId.txt"))) {
         throw 'Workspace or package path does not match this build.'
@@ -1240,7 +1364,7 @@ try {
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
-    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2','2.0.3',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
     if ($null -ne $meta.PSObject.Properties['Languages']) {
         $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
     }
@@ -1273,7 +1397,7 @@ try {
     $originalTar = Join-Path $sourcePayload "archive/$tarName"
     Assert-Plain $originalTar
     if ((Get-Sha $originalTar) -cne $imageHash) { throw 'Image TAR SHA256 mismatch.' }
-    Test-ImageTar $originalTar $image
+    $imageInfo = Test-ImageTar $originalTar $image -ReadBuildInfo
     $existing = Get-ImageId $image
     if (!$existing) {
         Write-Status '  Restoring the pinned image from the local verified TAR.'
@@ -1317,7 +1441,9 @@ try {
     Complete-BuildStep "$($ui.Checks) checks passed, container removed"
     Start-BuildStep 6 'Package' 'Checking inputs'
     Publish-Package $checkpoint
-    Complete-BuildStep 'SHA-256 verified'
+    Show-Activity 'Writing package report'
+    Publish-PackageReport $checkpoint $imageInfo
+    Complete-BuildStep 'SHA-256 and report verified'
     Write-Status 'SUCCESS. Offline tests and package verification passed.'
     $success = $true
     # Cleanup is best effort: a Docker conflict cannot invalidate a verified package.
@@ -1345,6 +1471,7 @@ try {
     Write-BuildBadge 'READY' ("Package verified in " + (Format-Elapsed $ui.BuildTimer.Elapsed)) DarkGreen
     Write-Host "  Package    $($ui.Archive)"
     Write-Host "  Checksums  $($ui.Sum)"
+    Write-Host "  Report     $($ui.Report)"
     Write-Host "  SHA-256    $($ui.Digest)"
 } catch {
     $message = $_.Exception.Message
@@ -1355,6 +1482,7 @@ try {
     }
     Write-Host "No automatic retry. Local-only recovery: -RecoverLocal $buildId with the same -BuildRoot."
 } finally {
+    if ($published.Report) { $published.Report.Dispose() }
     if ($published.Checksum) { $published.Checksum.Dispose() }
     if ($published.Package) { $published.Package.Dispose() }
     if ($null -ne $lock) { $lock.Dispose() }

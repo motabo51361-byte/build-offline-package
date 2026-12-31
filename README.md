@@ -1,6 +1,6 @@
 # Azure AI Translator 離線套件建置與部署指南
 
-在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.3），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
+在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.4），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
 
 | 你手上的資料 | 從哪裡開始 | 是否連線下載 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 | `.tar.gz` 和 `SHA256SUMS.txt` | [Windows 部署](#windows-部署) 或 [Linux 部署](#linux-部署) | 從套件載入映像 |
 | 正在運作的離線服務 | [更新與回復](#更新與回復) | 使用已帶到主機的套件 |
 
-**查閱其他主題**　[語言選擇](#選擇語言) · [參數](#建置參數) · [進度與結果](#判讀建置結果) · [建置後的清理](#建置後的清理) · [交付](#交付套件) · [授權管理](#授權與使用量紀錄) · [部署設定](#啟動前的部署設定) · [排錯](#疑難排解) · [安裝 Docker Desktop](#附錄-安裝-docker-desktop)
+**查閱其他主題**　[語言選擇](#選擇語言) · [參數](#建置參數) · [進度與結果](#判讀建置結果) · [建置後的清理](#建置後的清理) · [版本與授權報告](#套件版本與授權報告) · [交付](#交付套件) · [授權管理](#授權與使用量紀錄) · [部署設定](#啟動前的部署設定) · [排錯](#疑難排解) · [安裝 Docker Desktop](#附錄-安裝-docker-desktop)
 
 ## 第一次建置
 
@@ -43,11 +43,11 @@ tar.exe --version
 1. 在 `Languages` 提示按 Enter，選擇英文與繁體中文，或依[語言選單](#選擇語言)輸入其他組合。
 2. 輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`。端點檢查通過代表可以連線，金鑰會在下載時使用。
 3. 輸入 `TRANSLATOR_KEY`。畫面不會回顯金鑰。記下畫面上的 Build ID，以便查找日誌或接續建置。
-4. 等到畫面出現 `READY`，依 `Package` 和 `Checksums` 顯示的路徑[準備交付](#交付套件)。若出現 `ERROR`，先看[疑難排解](#疑難排解)。
+4. 等到畫面出現 `READY`，從 `Report` 查看[版本與授權報告](#套件版本與授權報告)，再依 `Package` 和 `Checksums` 的路徑[準備交付](#交付套件)。若出現 `ERROR`，先看[疑難排解](#疑難排解)。
 
 若目前的 PowerShell 工作目錄就是預定的建置根目錄，也可直接執行 `.\build-offline-package.ps1`。腳本會在該目錄建立 `.translator-v2` 和 `archive`。
 
-**建置與驗證成功後，腳本會自動清除這次的原始下載和驗證副本。** 套件、校驗檔及日誌留在 `archive`。失敗時保留現有工作檔案以便排查或接續。詳見[建置後的清理](#建置後的清理)。
+**建置與驗證成功後，腳本會自動清除這次的原始下載和驗證副本。** 套件、校驗檔、版本與授權報告及日誌留在 `archive`。失敗時保留現有工作檔案以便排查或接續。詳見[建置後的清理](#建置後的清理)。
 
 ### 選擇語言
 
@@ -109,7 +109,7 @@ D:\TranslatorBuild\
 │  │           └─ license.dat
 │  └─ local-<Build ID>\                     驗證副本，由腳本建立
 │     └─ models.json                        離線實測通過後建立
-└─ archive\                                 成品、校驗檔與日誌
+└─ archive\                                 成品、校驗檔、報告與日誌
 ```
 
 - 只有 `local-<Build ID>`、映像 TAR 或零散的模型檔，無法取代原始工作目錄。若只持有交付壓縮檔和校驗檔，請直接部署。
@@ -133,7 +133,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 .\build-offline-package.ps1 -BuildRoot $root -RecoverLocal 20260508_150000_1a2b3c4d
 ```
 
-`-Resume` 與 `-RecoverLocal` 的行為相同，擇一使用即可。兩者都會重新啟動隔離容器實測，成功封裝並驗證後也會清除指定批次的工作資料。接續只使用已寫入磁碟的完整檔案，無法續傳下載到一半的模型。缺件或雜湊不符時會停止，請先找回同批次的原始檔案。
+`-Resume` 與 `-RecoverLocal` 的行為相同，擇一使用即可。兩者都會重新啟動隔離容器實測，套件和報告都驗證成功後也會清除指定批次的工作資料。接續只使用已寫入磁碟的完整檔案，無法續傳下載到一半的模型。缺件或雜湊不符時會停止，請先找回同批次的原始檔案。
 
 ## 建置參數
 
@@ -175,12 +175,13 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 [OK   ] 4/6  File validation    00:00:48  4 models, config, license
 [LIC  ] Expires <授權到期時間>
 [OK   ] 5/6  Offline service    00:00:40  5 checks passed, container removed
-[OK   ] 6/6  Package            00:02:10  SHA-256 verified
+[OK   ] 6/6  Package            00:02:10  SHA-256 and report verified
 [CLEAN] Removed Docker image translator-offline:<tag>
 [CLEAN] Removed workspace for 20260508_150000_1a2b3c4d.
 [READY] Package verified in 00:21:20
   Package    D:\TranslatorBuild\archive\package-azure-ai-translator-container-20260508_150000_1a2b3c4d.tar.gz
   Checksums  D:\TranslatorBuild\archive\SHA256SUMS.txt
+  Report     D:\TranslatorBuild\archive\package-info-20260508_150000_1a2b3c4d.txt
   SHA-256    <雜湊值>
   Log        D:\TranslatorBuild\archive\log-local-20260508_150000_1a2b3c4d.log
 ```
@@ -194,7 +195,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | 3 模型與授權 | 新建置下載所選語言的模型及授權。`LOCAL` 表示沿用本機資料。`CHECK` 表示下載程序回傳未分類的 255，接下來必須通過檔案及服務驗證。 |
 | 4 檔案驗證 | 比對模型清單、加密檔、manifest、雙向路由和 `license.dat`。在驗證副本中依據 Config 內的 UUID 檔案建立 `current` 及 `current.env`，驗證期間不修改原檔。 |
 | 5 離線實測 | 啟動暫時容器，停用網路、映像拉取和授權下載，唯讀掛載模型與授權。從容器內檢查 `/ready`，逐一測試英文與各語言的雙向翻譯。選擇繁中時另測試漢字與拼音雙向轉寫。測試後移除容器。 |
-| 6 封裝 | 新套件會完整解壓，逐檔比對清單和 SHA-256，再核對發布的壓縮檔與校驗檔。若同批次套件已存在，先核對校驗檔，再完整解壓並與本次實測資料逐檔比對，保留既有套件。 |
+| 6 封裝 | 新套件會完整解壓，逐檔比對清單和 SHA-256，再核對發布的壓縮檔與校驗檔。若同批次套件已存在，先核對校驗檔，再完整解壓並與本次實測資料逐檔比對，保留既有套件。最後寫入並回讀 TXT 報告。 |
 
 - **`RX` 持續增加但仍顯示 `0 files saved`** 表示容器正在接收資料，第一個非空的 `.tgz.encrypted` 檔案尚未出現。`RX` 包含通訊開銷，速率約每 4 至 5 秒更新。容器未提供總下載量，因此不估算百分比。`RX unavailable` 表示暫時讀不到計數器。
 - **`READY` 且結束碼為 `0`** 表示套件通過驗證。建置機不會留下常駐翻譯服務。部署後仍要在目標主機驗收。
@@ -202,7 +203,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 
 ### 建置後的清理
 
-離線實測、封裝與套件驗證全部通過後，腳本先處理建置機的 Docker 映像，再清理本次的工作資料。全新建置、`-RecoverLocal` 及 `-Resume` 都適用。若建置或驗證失敗，腳本會保留映像和已寫入的工作資料。
+離線實測、封裝、套件驗證及報告寫入都成功後，腳本先處理建置機的 Docker 映像，再清理本次的工作資料。全新建置、`-RecoverLocal` 及 `-Resume` 都適用。若建置或驗證失敗，腳本會保留映像和已寫入的工作資料。
 
 #### 工作目錄
 
@@ -212,7 +213,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | `.translator-v2\local-<Build ID>\` | 移除本次的驗證副本、檢查點、暫存檔及解壓查驗目錄。 |
 | `.translator-v2\builder.lock` | 保留這個零位元組的鎖定檔。程序結束時會釋放鎖定，檔案存在不代表仍在建置。 |
 | `.translator-v2\` 內其他批次 | 保持原狀。 |
-| 建置根目錄下的 `archive\` | 保留交付壓縮檔、SHA-256 校驗檔及建置日誌。壓縮檔內仍有部署所需的映像 TAR、模型及授權。 |
+| 建置根目錄下的 `archive\` | 保留交付壓縮檔、SHA-256 校驗檔、TXT 報告及建置日誌。壓縮檔內仍有部署所需的映像 TAR、模型及授權。 |
 
 看到 `CLEAN Removed workspace for <Build ID>` 表示該批次的兩個工作目錄都已移除。若出現 `WARN Workspace cleanup incomplete`，請查閱 `Log` 中的路徑及原因。套件已通過驗證，但可能仍有部分工作檔案留在磁碟上。完成清理後，`.translator-v2` 目錄本身仍會存在。
 
@@ -228,16 +229,30 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 
 腳本先比對完整 Image ID，再使用 [`docker image rm --no-prune`](https://docs.docker.com/reference/cli/docker/image/rm/) 移除建置標籤，不會強制刪除或全域清理。若原批次記錄顯示曾執行 `docker pull`，即使當時已有快取，也會嘗試移除仍指向同一 Image ID 的 MCR 來源標籤。使用 `-UseLocalImage` 時保留自備來源標籤。已指向其他映像、來源不明的 MCR 標籤及其他無關標籤都會保留。
 
+## 套件版本與授權報告
+
+每次建置或接續成功，都會在壓縮檔旁產生一份 UTF-8 純文字報告。開啟 `READY` 下方 `Report` 指向的 `archive\package-info-<Build ID>.txt`，即可查閱以下資訊，無須解壓或載入 Docker 映像。
+
+| 區段 | 可查到的資訊 |
+| --- | --- |
+| 開頭 | Build ID、建立批次的腳本版本、產生報告的腳本版本、語言清單、壓縮檔名及 SHA-256。 |
+| `[License]` | `Valid from` 生效時間、`Expires` 到期時間及離線 API 實測結果。日期採用容器啟動日誌的明確訊息。只回報到期日時，生效日顯示 `Not reported`。請勿將建置日視為授權起日。 |
+| `[Container image]` | MCR 來源、映像建置編號、平台、離線標籤、完整 Image ID 及映像 TAR 的 SHA-256。若有 OCI 版本標籤也會列出。即使來源是 `latest`，仍可用 Image ID 辨識實際映像。 |
+| `[Models]` | 逐一列出語言方向、用途、完整模型目錄和末尾的十位版本碼。另列出 manifest 提供的模型版本、訓練程式版本及訓練 ID。例如 `generalnn` 和 `generalnn_translit` 分別列為翻譯與轉寫模型。 |
+
+`Not reported` 表示來源未提供可辨識的值。`time zone not reported` 表示時間沒有附時區。報告不含 Azure 金鑰、端點、授權檔內容或原始日誌。請先核對報告的檔名及 `Package SHA-256` 與實際交付檔案一致。
+
 ## 交付套件
 
-先建立一個空的交付目錄。依 `READY` 下方顯示的路徑，只複製同一批次的兩個檔案。
+先建立一個空的交付目錄。依 `READY` 下方顯示的路徑複製同一批次的壓縮檔和校驗檔，建議一併提供版本與授權報告供查閱。
 
 | 畫面欄位 | 交付檔名 | 用途 |
 | --- | --- | --- |
 | `Package` | `package-azure-ai-translator-container-<Build ID>.tar.gz` | 映像、模型、授權及部署設定。保持原檔名。 |
 | `Checksums` | `SHA256SUMS.txt` | 離線主機用來核對檔名及 SHA-256。 |
+| `Report` | `package-info-<Build ID>.txt` | 供部署人員核對語言、版本及效期。部署指令只需要前兩個檔案。 |
 
-當建置根目錄的 `archive` 已有其他批次的校驗檔時，腳本可能輸出 `SHA256SUMS-<Build ID>.txt`。請只將**交付副本**改名為 `SHA256SUMS.txt`，保留建置端的原檔。另將 Build ID、`LANG` 語言清單、`LIC` 到期資訊和 `SHA-256` 值告知部署人員，方便驗收。
+當建置根目錄的 `archive` 已有其他批次的校驗檔時，腳本可能輸出 `SHA256SUMS-<Build ID>.txt`。請只將**交付副本**改名為 `SHA256SUMS.txt`，保留建置端的原檔。
 
 套件含授權，請使用受信任的傳輸媒體並限制檔案存取。若壓縮檔及校驗檔可能同時遭竄改，請透過另一個可信管道向建置人員核對雜湊值。不要交付 API 金鑰、工作目錄或原始日誌，也不要將它們提交到 Git。
 
@@ -300,7 +315,7 @@ services:
 
 ## Windows 部署
 
-使用 Windows PowerShell 5.1 或 PowerShell 7。在離線主機啟動 Docker Desktop，依[建置機檢查指令](#準備建置機)確認 Docker 使用 Linux 容器、Compose 和 tar 可用。將兩個交付檔案放在同一個來源目錄。
+使用 Windows PowerShell 5.1 或 PowerShell 7。在離線主機啟動 Docker Desktop，依[建置機檢查指令](#準備建置機)確認 Docker 使用 Linux 容器、Compose 和 tar 可用。將壓縮檔及校驗檔放在同一個來源目錄。
 
 以下範例從 `E:\` 讀取套件。請在同一個 PowerShell 視窗依序執行，每段都要成功才進行下一段。資料夾名稱可依實際 Build ID 調整，每次使用新的版本目錄。
 
@@ -747,6 +762,7 @@ switch_translator_release "$new_dir" "$old_dir" reload
 | 磁碟空間不足 | 建立新套件前，可用空間需達驗證副本大小的 2.05 倍加 256 MiB。重新驗證既有套件時，解壓前需預留一份驗證副本大小加 256 MiB。另檢查 Docker Desktop 虛擬磁碟空間。 |
 | `Isolated readiness timed out` | 檢查記憶體、授權、模型及映像中的 Bash、timeout、base64、cat。若模型載入較慢，可在接續時加上 `-ReadyTimeoutSeconds 600`。 |
 | `Existing package checksum mismatch` | 核對同一 Build ID 的套件和校驗檔，從可信備份還原相符檔案，保留原始資料供查驗。 |
+| `Package report conflict` 或報告寫入失敗 | 腳本保留同名檔案和工作資料，且不執行成功後的清理。先核對、備份衝突的報告並移到其他位置，或修正寫入權限，再用原 Build ID 接續。內容完全相同的報告可直接沿用。 |
 | `Workspace cleanup incomplete` | 確認交付套件和校驗檔仍相符。依日誌檢查檔案占用、唯讀屬性、權限或非預期的連結。請勿整個移除 `.translator-v2`，其他批次可能仍需接續。 |
 | `Cleanup failed` 或建置機意外關機 | 用 `docker compose ls -a` 及 `docker ps -a` 找出該批次的下載或測試專案。接續不會清理先前殘留的專案。 |
 
