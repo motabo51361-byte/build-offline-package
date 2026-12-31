@@ -1,14 +1,17 @@
-# Azure AI Translator Offline Package Builder v2
+# Azure AI Translator Offline Package Builder v2.0.1
 
-在可連網的 Windows 建置機製作**繁體中文與英文雙向翻譯**的離線套件，供 Windows 或 Linux 主機部署。建置機需要已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
+在 Windows 製作繁體中文與英文雙向翻譯的離線套件，供 Windows 或 Linux 主機部署。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
 
-**頻寬有限時，請先看第 2 章。** 首次執行會下載映像檔、翻譯模型及授權。建議在網路穩定的建置機製作，將套件與校驗檔一起帶到離線主機。只閱讀文件或使用 `Get-Help .\build-offline-package.ps1 -Detailed` 不會開始建置。
+**已有 v2.0.0 下載資料，或 STEP 3 顯示 `other, exit 255`？** 先保留原本的 `.translator-v2`，確認使用本版腳本，再依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
 
-| 想做的事 | 請參考 |
-| --- | --- |
-| 從 v1 升級或首次建置 | [執行方式與參數](#21-第一次建置) |
-| 下載逾時、建置中斷或驗證失敗 | [接續建置](#23-接續建置) 和 [疑難排解](#26-疑難排解) |
-| 在 Windows 或 Linux 部署與回復 | 第 3、4 章或第 5、6 章 |
+| 要做的事 | v2.0.1 的執行方式 | 會下載嗎？ |
+| --- | --- | --- |
+| 沿用既有建置 | [`-RecoverLocal <Build ID>` 或 `-Resume <Build ID>`](#23-接續建置) | 不會。缺件或驗證失敗就停止。 |
+| 從頭建置 | [`-AllowDownload`](#21-第一次建置) | 會下載映像檔、模型與授權。 |
+| 新建置，已有指定的 MCR 映像檔 | [`-AllowDownload -UseLocalImage`](#21-第一次建置) | 仍會下載模型與授權。 |
+| 部署、更新或回復 | [Windows](#3-windows-離線執行下載好的-docker-image) 或 [Linux](#5-linux-離線執行下載好的-docker-image) | 使用已帶到主機的套件。 |
+
+**從 v2.0.0 升級時請留意**，不帶參數會停止，`-Resume` 已改為純本機接續，`-RefreshModels` 已移除。新建置只嘗試下載一次模型與授權。成功後保留原工作目錄和驗證副本。
 
 ## 目錄
 
@@ -455,91 +458,111 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 
 ## 2.1 第一次建置
 
-使用 Windows PowerShell 5.1 或 PowerShell 7，先啟動 Docker Desktop 並切換至 Linux 容器。確認電腦可使用 `docker compose` 和 `tar.exe`。請選用受信任、限制存取且空間充足的本機磁碟，建議使用較短的路徑，避免把模型、授權檔或工作目錄放到 Git 及雲端同步資料夾。
+使用 Windows PowerShell 5.1 或 PowerShell 7，啟動 Docker Desktop 並切換至 Linux 容器，確認 `docker compose` 和 `tar.exe` 可用。建議使用路徑短、權限受限的本機磁碟目錄。請勿將模型、授權或建置目錄放在 Git 或雲端同步資料夾。
 
-1. 到 Azure 入口網站開啟已獲准使用離線容器、且已設定相應承諾用量方案的 Translator 資源。從「金鑰與端點」取得資源金鑰與 HTTPS 端點。詳見 [Microsoft 離線容器設定](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/disconnected-containers)。
-2. 在放有 `build-offline-package.ps1` 的目錄開啟 PowerShell。下列範例將工作資料與成品放在 `D:\TranslatorBuild`，可依本機磁碟修改。
-3. 依提示先輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`，再輸入 `TRANSLATOR_KEY`。輸入金鑰時畫面不會顯示內容。
+如果手上已有 Build ID，請直接看[第 2.3 節](#23-接續建置)。下列兩個範例都會連線，請擇一執行。
 
-```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild
-```
+1. 在 Azure 入口網站開啟已獲准使用離線容器、且已設定相應承諾用量方案的 Translator 資源。從「金鑰與端點」取得資源金鑰與 HTTPS 端點。詳見 [Microsoft 離線容器設定](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/disconnected-containers)。
+2. 在放有 `build-offline-package.ps1` 的目錄開啟 PowerShell。範例使用 `D:\TranslatorBuild`，請依本機環境調整。
+3. 執行指令後，依提示輸入 `TRANSLATOR_ENDPOINT_URI`，例如 `https://<resource>.cognitiveservices.azure.com`，再輸入 `TRANSLATOR_KEY`。金鑰不會顯示在畫面上。請記下本次 Build ID。
 
-**頻寬有限時**，建議在網路穩定的機器製作套件。下列指令只使用本機已有的指定映像檔，並將模型下載限制為一次嘗試。若找不到映像檔就停止。**此指令仍會連線下載模型與授權。**
+**下載映像檔、模型與授權**
 
 ```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -UseLocalImage -ImageTag latest -MaxAttempts 1
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -AllowDownload
 ```
 
-v1 使用者可直接換用 v2 腳本。v2 只接續自己建立的工作目錄，無法驗證 v1 的部分下載。建置前請另存舊版 `SHA256SUMS.txt`，或指定新的 `-BuildRoot`。
+**使用本機已有的映像檔，仍下載模型與授權**
+
+```powershell
+.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -AllowDownload -UseLocalImage -ImageTag latest
+```
+
+第二個範例會查找本機的 `mcr.microsoft.com/azure-cognitive-services/translator/text-translation:latest`，找不到就停止。若只有先前建置的映像 TAR 和完整模型，請使用 `-RecoverLocal`。
 
 ## 2.2 參數與預設值
 
+同一次執行只能選擇 `-RecoverLocal`、`-Resume`、`-AllowDownload` 其中一種模式。使用 `Get-Help .\build-offline-package.ps1 -Detailed` 可查看範例，不會啟動建置。
+
 | 參數 | 預設值 | 用途 |
 | --- | --- | --- |
-| `-BuildRoot` | 目前 PowerShell 目錄 | 本機磁碟下的建置根目錄。同一根目錄一次只允許一個建置程序。 |
-| `-ImageTag` | `latest` | 新建置使用的 MCR 標籤。下載後固定 Image ID，不在後續步驟重新抓取 `latest`。 |
-| `-UseLocalImage` | 關閉 | 禁止腳本執行 `docker pull`。如有已驗證的映像 TAR，接續時仍可從磁碟載入。 |
-| `-MaxAttempts` | `3` | 映像下載與模型下載各自的總嘗試次數，包含第一次，可設 1 至 8。 |
-| `-RetryDelaySeconds` | `60` | 第一次重試前等候的秒數，之後每次加倍。 |
-| `-MinFreeGB` | `10` | 起始及每次模型下載前，工作磁碟需有的最低可用 GiB。另有封裝空間檢查。 |
-| `-DownloadWatchdogMinutes` | `90` | 每次模型下載的外層程序等待上限，可設 65 至 1440 分鐘。無法改變 Translator 自身的一小時限制。 |
-| `-ReadyTimeoutSeconds` | `300` | 本機離線設定測試等待 `/ready` 的秒數，可設 30 至 3600。 |
-| `-Resume` | 未指定 | 指定先前失敗的 Build ID，使用原映像版本。不能與 `-ImageTag` 一起指定。 |
-| `-RefreshModels` | 關閉 | 搭配 `-Resume`，重新取得模型和授權。會產生網路流量。 |
+| `-BuildRoot` | 目前 PowerShell 目錄 | 本機建置根目錄。同一根目錄一次只允許一個建置程序。 |
+| `-RecoverLocal` | 未指定 | 以 Build ID 驗證既有下載並接續封裝。無須端點或金鑰。 |
+| `-Resume` | 未指定 | 本版與 `-RecoverLocal` 相同。請勿用舊版腳本執行此指令。 |
+| `-AllowDownload` | 關閉 | 明確允許建立新 Build ID 並連網下載。不能與本機接續參數混用。 |
+| `-MinFreeGB` | `10` | 執行前要求的最低可用 GiB。另有封裝空間檢查。 |
+| `-ReadyTimeoutSeconds` | `300` | 等待驗證容器的 `/ready`，可設 30 至 3600 秒。 |
+
+下列參數只供 `-AllowDownload` 使用。
+
+| 參數 | 預設值 | 用途 |
+| --- | --- | --- |
+| `-ImageTag` | `latest` | MCR 來源標籤。建置時記錄 Image ID，接續時固定使用該 ID。 |
+| `-UseLocalImage` | 關閉 | 跳過 `docker pull`，仍須下載模型與授權。 |
+| `-MaxAttempts` | `3` | 僅控制拉取映像檔的總嘗試次數，包含第一次，可設 1 至 8。 |
+| `-RetryDelaySeconds` | `60` | 拉取映像檔遇到暫時性錯誤時，首次重試前的等待秒數，之後每次加倍。 |
+| `-DownloadWatchdogMinutes` | `90` | 模型下載期間等待 Compose 程序的上限，可設 65 至 1440 分鐘。無法延長服務本身的時限。 |
 | `-Endpoint` | 互動輸入 | Translator 資源的 HTTPS 端點。 |
-| `-TranslatorKey` | 互動輸入 | 僅接受 `SecureString`。自動化時從受信任的密碼保存機制取得，避免將明文金鑰寫入指令。 |
+| `-TranslatorKey` | 互動輸入 | 僅接受 `SecureString`。自動化時請從受信任的密碼保存機制取得，避免將明文金鑰寫入指令。 |
 
 ## 2.3 接續建置
 
-第一次執行時，畫面與記錄會列出 Build ID，例如 `20260508_150000_1a2b3c4d`。失敗後保留 `.translator-v2\<Build ID>\`。請沿用相同的 `-BuildRoot`，並把範例編號換成實際值。
+先確認使用 v2.0.1 的 `build-offline-package.ps1`。沿用原本的 `-BuildRoot`，將範例中的 Build ID 換成實際目錄名稱。請指定含有 `.translator-v2` 的上一層目錄。
 
 ```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -Resume 20260508_150000_1a2b3c4d
+$root = 'D:\TranslatorBuild'
+Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force |
+    Where-Object { $_.Name -match '^\d{8}_\d{6}_[a-f0-9]{8}$' } |
+    Select-Object Name, LastWriteTime
 ```
 
-| 上次完成的位置 | 接續行為 |
+```powershell
+.\build-offline-package.ps1 -BuildRoot $root -RecoverLocal 20260508_150000_1a2b3c4d
+```
+
+本機接續支援 v2.0.0、v2.0.1 及先前的本機修正版工作目錄。無法沿用 v1 的部分下載。請勿將 `local-` 前綴放入 Build ID。腳本不會呼叫 Azure 端點、執行 `docker pull`、下載模型或更新授權。
+
+| 手上的資料 | 本機接續時的處理 |
 | --- | --- |
-| 只完成映像下載 | 核對 Image ID，重新產生或驗證映像 TAR。若原映像已移除且無可用 TAR，會嘗試取得同版本，ID 不符就停止。 |
-| 模型下載中斷 | 沿用已驗證的映像 TAR，隔離上一次的下載目錄，重新取得模型與授權。 |
-| 模型與授權已驗證 | 逐檔核對 SHA256。檢查通過後跳過模型下載及金鑰提示，重新執行雙向翻譯和封裝驗證。 |
-| 模型或授權檔遭更動 | 停止建置。確認要重新下載後，再使用下列指令。 |
+| Image TAR、`image.json` 都在，但 Docker 快取已移除 | 先核對 SHA-256 和 TAR 標籤，再以 `docker load` 載入本機 TAR，確認 Image ID。 |
+| STEP 3 回傳 255，尚無 `models.json` | 從 `models/Config` 讀取唯一的環境設定和 JSON 路由，檢查四組模型、manifest 與 `license.dat`。全部通過離線實測後建立檢查點。 |
+| 已有 `models.json` | 核對原有檔案雜湊，重新測試離線服務。已存在的套件只核對校驗檔，不覆寫。 |
+| 只有 Image、模型未下載完、授權失效或設定無法判定 | 停止並保留資料。先找回同一次建置的完整檔案。確定要重新下載時，另用 `-AllowDownload` 建立新批次。 |
 
-```powershell
-.\build-offline-package.ps1 -BuildRoot D:\TranslatorBuild -Resume 20260508_150000_1a2b3c4d -RefreshModels
-```
-
-**接續範圍以已驗證的步驟為單位。** Microsoft 未保證容器能續傳未完成的模型檔案。重新嘗試可能從頭下載。v2 將先前未完成的資料移到 `incomplete-<識別碼>`，防止舊檔混入成品。成功後會清除此建置的工作目錄。若決定放棄建置，請先確認對應的下載容器已移除，再依組織規定處理該次工作資料。
+本機接續只能使用已落盤的完整檔案，不支援從網路續傳某個未完成模型的剩餘位元組。下載量或退出碼都不足以證明模型可用。
 
 ## 2.4 建置與驗證流程
 
+全新建置先檢查端點、固定映像版本並下載模型及授權。下載時每 30 秒顯示落盤容量和經過時間。端點回應只代表可連線，尚未證實金鑰有效。兩種建置方式共用以下驗證流程。
+
 | 步驟 | 檢查與處理 |
 | --- | --- |
-| 0　環境 | 檢查 Docker Linux 引擎、Compose、tar 和可用空間。需要下載模型時才以 HTTPS HEAD 測試端點。收到 HTTP 回應只代表可連線，尚未證實金鑰有效。 |
-| 1、2　映像檔 | 從 MCR 取得 Translator 映像或沿用本機映像，以 `translator-offline:<Image ID 前 12 碼>` 固定版本。檢查 TAR 中的 `manifest.json` 和標籤，記錄 SHA256。 |
-| 3　模型與授權 | 取得 `zh-Hant,en` 的模型及離線授權。透過 `--exit-code-from azure-ai-translator` 取得服務結束碼。每 30 秒顯示已落盤容量和經過時間，容量不代表完成比例。 |
-| 4　必要檔案 | 解析本次輸出的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，逐一檢查模型目錄、設定檔及授權目錄，記錄各檔案雜湊。 |
-| 5　離線設定 | 使用 `DOWNLOADLICENSE=false`、`--pull never`，不提供金鑰及計費端點。測試容器只在 `127.0.0.1` 的動態連接埠提供服務。等待 `/ready`，測試英翻繁中與繁中翻英，確認目標語言正確、譯文非空且與輸入不同。 |
-| 6　封裝 | 先寫暫存檔，檢查 tar 結束碼，完整解壓並比對檔案清單與每個檔案的 SHA256。全部通過後才發布套件和校驗檔。 |
-| 7　清理 | 移除本次工作目錄，保留 Docker 快取和離線映像標籤。下載與測試容器均在各自的 `finally` 區段清理。 |
+| 1、2　映像檔 | 驗證 `image.json` 記錄的 SHA-256、TAR 的 `manifest.json`、`translator-offline:<Image ID 前 12 碼>` 標籤與本機 Image ID。 |
+| 3、4　模型與授權 | 解析環境設定中的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，接受模型清單尾端的逗號。驗證繁中、英文雙向翻譯及轉寫的四組加密模型、對應 manifest、JSON 路由與授權。原檔留在原位。 |
+| 5　離線實測 | 使用 `network_mode: none`、`--pull never`、`DOWNLOADLICENSE=false`，唯讀掛載模型與授權，不提供金鑰或計費端點。透過 `docker exec` 在容器內呼叫 `/ready`、雙向 `/translate` 與雙向 `/transliterate`，通過後建立本機 `models.json`。 |
+| 6　封裝 | 建立暫存壓縮檔，完整解壓，比對檔案清單和每個檔案的 SHA-256，再發布套件及校驗檔。 |
 
-步驟 5 驗證離線設定，建置主機不會被強制斷網。交付後仍應在目標主機執行第 3 或第 5 章的驗收測試。
+腳本不執行下載的環境檔，也不跟隨 `Config/current` 或 `Config/current.env` 連結。它會在驗證副本中，以同目錄下的 UUID 普通檔案建立兩份可跨平台使用的副本。驗證期間不開放主機連接埠。交付後請在目標主機依第 3 或第 5 章驗收。
 
 ## 2.5 輸出與保護
 
-成功時以 `archive\SHA256SUMS.txt` 指定的檔名為準。每次成功建置都會更新這份單筆校驗檔。請將它與對應的 `.tar.gz` 一起保存，避免與先前版本混用。
+以本次記錄中的 `Package` 和 `Checksum file` 路徑為準。第一份校驗檔通常為 `SHA256SUMS.txt`。若該檔屬於另一批次，腳本會建立 `SHA256SUMS-<Build ID>.txt`，保留舊檔。
 
 ```text
 D:\TranslatorBuild\
   archive\
     package-azure-ai-translator-container-<Build ID>.tar.gz
-    SHA256SUMS.txt
-    log-download-models_<Build ID>.log
+    SHA256SUMS.txt 或 SHA256SUMS-<Build ID>.txt
+    log-local-<Build ID>.log
   .translator-v2\
     builder.lock
+    <Build ID>\           原始建置資料
+    local-<Build ID>\     驗證副本、models.json 與解壓查驗目錄
 ```
 
-套件只收錄下列交付內容。原始下載輸出、工作記錄、測試用 Compose 與金鑰均不列入交付清單。
+**交付時只複製同一批次的壓縮檔和校驗檔。** 若使用帶 Build ID 的校驗檔，請將它複製到獨立的交付目錄，將交付副本命名為 `SHA256SUMS.txt`，供第 3 章及第 5 章的指令使用。請勿覆蓋建置端其他批次的校驗檔。
+
+解壓後的交付內容如下。
 
 ```text
 archive/oci-azure-translator-text-translation.tar
@@ -549,27 +572,30 @@ azure-ai-translator/license/
 compose_config/dotnet_translate/TranslateFiles/
 ```
 
-- v2 不建立或覆寫 `.env`。僅在啟動下載時透過子程序環境提供金鑰。具有 Docker 管理權限的人員可能在下載容器存在時看到金鑰。
-- 建置記錄包含步驟、嘗試次數、耗時、檔案路徑及錯誤摘要。請限制建置目錄和交付包的存取權限，不要將其中的授權、模型或日誌上傳至公開儲存庫。
-- 缺少必要檔案或任一驗證失敗時，程序結束碼為 `1`。舊版校驗檔可能仍在，請先確認本次顯示 `SUCCESS` 和新的 Build ID。
+- 套件內含授權。請限制建置目錄和套件的存取權限，勿將模型、授權、金鑰或日誌提交至 Git。
+- 腳本不建立或覆寫 Compose 的 `.env`。新建置只在啟動下載時透過子程序環境傳入金鑰。具有 Docker 管理權限的人員可能在下載容器存在時看見金鑰。
+- 全新建置將下載結束碼、錯誤分類和幾個狀態欄位記在 `<Build ID>\download-status.json`，不保存原始 Docker 輸出。v2.0.0 的下載日誌仍在原本的 `archive\log-download-models_<Build ID>.log`。
+- 成功後保留來源、驗證副本、解壓副本與 Docker 快取。請以本次 `SUCCESS` 和結束碼 `0` 確認成功，勿只看舊校驗檔是否存在。
 
 ## 2.6 疑難排解
 
 | 現象 | 建議處理 |
 | --- | --- |
-| `context deadline exceeded` | [Microsoft 容器 FAQ](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/container-faq) 說明文字翻譯模型需在一小時內下載完。此限制適用於模型下載。整次建置可超過一小時。若反覆逾時，請檢查代理伺服器、防火牆與可用頻寬，改用穩定的建置環境。 |
-| 暫時性網路錯誤、HTTP 429 或服務暫時無法使用 | 預設最多嘗試三次，重試前分別等待 60、120 秒。若輸出含可解析的 `Retry-After`，採較長的等待時間。超過一小時就停止，等候指定時間後再接續。 |
-| 401、403 或 `authorization` | 核對金鑰、端點、資源類型及離線授權資格。授權錯誤、磁碟不足與無法判別的錯誤均不自動重試。 |
-| `outer download watchdog timed out` | 外層 Compose 程序等待過久。檢查 Docker 與網路。放寬此參數不會延長服務的模型下載時限。 |
-| 磁碟空間不足 | 預留來源檔、失敗嘗試的檔案、壓縮檔及解壓驗證副本的空間。封裝前另要求可用空間至少約為當下工作套件大小的 2.05 倍加 256 MiB。Docker Desktop 的虛擬磁碟也需有空間。 |
-| `Offline readiness timed out` | 檢查容器記憶體、模型及授權效期。若模型載入較慢，可在接續時增加 `-ReadyTimeoutSeconds`。 |
-| `Cleanup failed` 或主機異常關機 | 檢查 `docker compose ls -a` 與 `docker ps -a`。建置用專案為 `tr<Build ID>-dl` 和 `tr<Build ID>-test`。確認 Docker 恢復後接續該編號，並檢查是否仍有含金鑰的下載容器。若金鑰已暴露，請依組織程序輪替。 |
+| `Model download failed (other)`、`exit 255` | 先確認模型、設定及授權是否已寫入。v2.0.1 遇到未分類的 255 會繼續驗證，必須通過完整檢查及離線實測。v2.0.0 留下的檔案可依第 2.3 節接續。 |
+| `current`、`current.env` 在 Windows 顯示 0 bytes | 可能是 Linux 符號連結。保留原狀，確認 Config 目錄內的兩個 UUID 檔案都在，不要自行建立空白檔。 |
+| `context deadline exceeded` | [Microsoft 容器 FAQ](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/container-faq) 說明模型下載的一小時限制。請檢查網路與頻寬。單憑退出碼 255 無法判定逾時。 |
+| `exit 124` | 檢查 Docker、網路與外層 `-DownloadWatchdogMinutes`。超過該等待時間時腳本會停止本次下載。 |
+| 暫時性網路問題、HTTP 429 | 只有拉取映像檔會依設定重試。模型與授權不會自動重新下載。 |
+| 401、403、`authorization` | 檢查資源金鑰、端點、資源類型及離線容器使用資格。已辨識的授權錯誤不會因結束碼為 255 而略過。 |
+| 磁碟空間不足 | `-MinFreeGB` 只是啟動門檻。新建置請為來源、驗證副本、壓縮檔與解壓副本預留約四份資料的空間。封裝前另檢查可用空間是否達驗證副本大小的 2.05 倍加 256 MiB。Docker Desktop 的虛擬磁碟也需有空間。 |
+| `Isolated readiness timed out` | 檢查 Docker 記憶體、模型、授權效期和映像內的 Bash、timeout、base64、cat。若模型載入較慢，可在接續時增加 `-ReadyTimeoutSeconds`。 |
+| `Cleanup failed` 或主機異常關機 | 用 `docker compose ls -a` 和 `docker ps -a` 確認 `tr<Build ID>-dl` 或本次測試專案的狀態。接續不會主動清除舊專案。若金鑰已暴露，請依組織程序輪替。 |
 
 ## 2.7 自訂詞彙表與網路
 
-部署端在解壓根目錄執行 Compose，保留 `--project-directory .`。將自訂詞彙表放在 `compose_config/dotnet_translate/TranslateFiles/`。容器內的 `HotfixDataFolder` 和掛載目標都沿用 `/user/local/customhotfix`。
+部署端在解壓根目錄執行 Compose，保留 `--project-directory .`。自訂詞彙表目錄為 `compose_config/dotnet_translate/TranslateFiles/`，掛載至 `/user/local/customhotfix`。本版預設 `HotfixReloadEnabled: "false"`。若要啟用熱載入，先準備相容的自訂詞彙檔與 `version.json`，再修改部署端的 Compose 設定並重新啟動服務。
 
-預設建立 `adi-network` 橋接網路。若需加入既有網路，例如 `meebot`，先用 `docker network ls` 確認網路存在，再於解壓後的 Compose 修改下列兩處，保留其他服務設定。
+部署時使用 Compose 預設網路，主機連接埠對應為 `5000:5000`。若需加入既有網路，例如 `meebot`，先用 `docker network ls` 確認網路存在，再於解壓後的 Compose 修改下列兩處，保留其他服務設定。
 
 ```yaml
 networks:
@@ -589,7 +615,7 @@ services:
 
 ## 3.1 將套件帶到離線機器
 
-將同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt` 放在受信任的傳輸媒體同一目錄。套件含授權檔，請限制存取權限。SHA256 可偵測傳輸損毀，若檔案和雜湊值可能同時遭竄改，請另向發行者核對雜湊值。
+依[第 2.5 節](#25-輸出與保護)準備同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt`，放在受信任的傳輸媒體同一目錄。套件含授權檔，請限制存取權限。SHA256 可偵測傳輸損毀，若檔案和雜湊值可能同時遭竄改，請另向發行者核對雜湊值。
 
 以下假設來源為 `E:\`。請依實際環境修改來源與版本目錄，並在同一個 PowerShell 視窗執行。每次部署都使用新的空目錄。
 
@@ -782,7 +808,7 @@ docker ps
 
 ## 5.2 將套件帶到 Linux 離線伺服器
 
-將同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt` 放在受信任的傳輸媒體同一目錄。套件包含授權檔，請限制存取權限。以下假設來源為 `/mnt/usb`，版本根目錄為 `/opt/azure-ai-translator-offline/releases`。請先由管理員備妥可寫入的版本根目錄。
+依[第 2.5 節](#25-輸出與保護)準備同一次建置的 `package-azure-ai-translator-container-*.tar.gz` 和 `SHA256SUMS.txt`，放在受信任的傳輸媒體同一目錄。套件包含授權檔，請限制存取權限。以下假設來源為 `/mnt/usb`，版本根目錄為 `/opt/azure-ai-translator-offline/releases`。請先由管理員備妥可寫入的版本根目錄。
 
 在同一個 Bash 工作階段執行以下指令，版本名稱依實際環境調整。
 
