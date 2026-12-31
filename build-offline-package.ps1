@@ -7,6 +7,8 @@ Build or recover an Azure AI Translator offline package on Windows.
 -Resume is also local-only. Neither mode uses keys, endpoint checks or pull.
 Missing, ambiguous or changed input stops the build. The original workspace is retained.
 New builds prompt for languages, endpoint and key. English is always included.
+After verification, remove the unused build image and its matching pulled tag.
+-UseLocalImage keeps the supplied source tag. Image TARs and downloads stay on disk.
 .PARAMETER Languages
 Comma-separated Translator language codes or a string array. Pass this parameter
 to skip the language menu. Recovery always uses the original build languages.
@@ -52,7 +54,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$version = '2.0.1'
+$version = '2.0.2'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
 $tarName = 'oci-azure-translator-text-translation.tar'
@@ -308,7 +310,7 @@ function Get-Sha([string]$Path) {
 # Both pipes must be drained concurrently even while a large model is downloading.
 function Invoke-Docker {
     param([string[]]$Arguments, [switch]$Download, [switch]$QuietFailure, [string]$InputText)
-    if ($localOnly -and ($Download -or $Arguments[0] -notin @('info','image','load','compose','exec','logs','inspect'))) {
+    if ($localOnly -and ($Download -or $Arguments[0] -notin @('info','image','load','compose','exec','logs','inspect','ps'))) {
         throw 'Docker operation blocked in local mode.'
     }
     $pi = New-Object Diagnostics.ProcessStartInfo
@@ -503,7 +505,7 @@ function Save-NewImage {
     $null = Invoke-Docker @('save','-o',"$imageTar.partial",$image)
     Test-ImageTar "$imageTar.partial" $image
     [IO.File]::Move("$imageTar.partial",$imageTar)
-    Write-Record (Join-Path $sourceDir 'image.json') @{Id=$id; Sha256=(Get-Sha $imageTar)}
+    Write-Record (Join-Path $sourceDir 'image.json') @{Id=$id; Sha256=(Get-Sha $imageTar); SourcePulled=(!$UseLocalImage)}
 }
 
 function Start-NewDownload {
@@ -1049,10 +1051,58 @@ function Publish-Package($Checkpoint) {
         [IO.File]::Move($destination,$tempFile)
         throw
     }
+    if ([IO.File]::ReadAllText($sum).Trim() -cne "$digest  $packageName" -or (Get-Sha $destination) -cne $digest) {
+        throw 'Published archive or checksum verification failed. Docker image retained.'
+    }
     $ui.Digest = $digest
     Write-Status "  Package: $destination"
     Write-Status "  SHA256:  $digest"
     Write-Status "  Checksum file: $sum"
+}
+
+function Remove-VerifiedBuildImage {
+    # Called only after the offline checks and successful package publication/verification.
+    if (!$success -or $ui.Digest -cnotmatch '^[0-9a-f]{64}$' -or
+        $imageId -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+        $image -cne ('translator-offline:' + $imageId.Substring(7,12))) {
+        throw 'Image cleanup requires a verified package and pinned image.'
+    }
+
+    # Docker can untag a shared image even when it is in use. Check stopped containers too.
+    $users = Invoke-Docker @('ps','-a','-q','--filter',"ancestor=$imageId") -QuietFailure
+    if ($users.Code) { throw 'Could not check Docker container references. Cleanup skipped.' }
+    if ($users.Out) {
+        return @{Label='KEEP'; Message="A container still references $image or a descendant."}
+    }
+
+    # Remove only our exact tags. Never delete by ID or force deletion. Old checkpoints
+    # cannot tell whether the source was supplied by the user, so keep its MCR tag.
+    $refs = @($image)
+    if ($savedImage.PSObject.Properties['SourcePulled'] -and
+        $savedImage.SourcePulled -is [bool] -and $savedImage.SourcePulled -and
+        $meta.SourceTag -is [string] -and $meta.SourceTag -cmatch '^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z') {
+        $refs += "$($repository):$($meta.SourceTag)"
+    }
+    foreach ($ref in $refs) {
+        # In particular, :latest may have been updated by a different build.
+        $current = Get-ImageId $ref
+        if ($current -cne $imageId) {
+            if ($ref -ceq $image) { throw 'Build tag changed or unavailable. Cleanup skipped.' }
+            Write-Status "  Skipped source tag $ref (absent, changed or unavailable)."
+            continue
+        }
+        $rm = Invoke-Docker @('image','rm','--no-prune',$ref) -QuietFailure
+        if ($rm.Code) { throw "Docker could not remove $ref (exit $($rm.Code)). No forced removal." }
+        Write-Status "  Removed Docker tag $ref."
+    }
+
+    # Do not claim deletion just because a tag disappeared or Docker became unreachable.
+    $remaining = Invoke-Docker @('image','ls','--all','--quiet','--no-trunc') -QuietFailure
+    if ($remaining.Code) { throw 'Could not verify the final Docker image state.' }
+    if ($imageId -cin ($remaining.Out -split '\s+')) {
+        return @{Label='KEEP'; Message='Build tag removed. Image remains in Docker under another reference.'}
+    }
+    return @{Label='CLEAN'; Message="Removed Docker image $image."}
 }
 
 try {
@@ -1098,7 +1148,7 @@ try {
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
-    if ($meta.Version -notin @('2.0.0','2.0.1-local',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
     if ($null -ne $meta.PSObject.Properties['Languages']) {
         $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
     }
@@ -1176,14 +1226,22 @@ try {
     Start-BuildStep 6 'Package' 'Checking inputs'
     Publish-Package $checkpoint
     Complete-BuildStep 'SHA-256 verified'
-    $success = $true
     Write-Status 'SUCCESS. Original download and local verification workspace retained.'
+    $success = $true
+    # Cleanup is best effort: a Docker conflict cannot invalidate a verified package.
+    try {
+        $cleanup = Remove-VerifiedBuildImage
+    } catch {
+        $cleanup = @{Label='WARN'; Message="Package verified. Image cleanup incomplete: $($_.Exception.Message)"}
+    }
+    $color = switch ($cleanup.Label) { 'CLEAN' {'DarkGreen'} 'KEEP' {'DarkBlue'} default {'DarkYellow'} }
+    Write-BuildBadge $cleanup.Label $cleanup.Message $color
+    try { Write-Status "  $($cleanup.Label)  $($cleanup.Message)" } catch { Write-Warning 'Could not log the Docker cleanup result.' }
     Write-Host ''
     Write-BuildBadge 'READY' ("Package verified in " + (Format-Elapsed $ui.BuildTimer.Elapsed)) DarkGreen
     Write-Host "  Package    $($ui.Archive)"
     Write-Host "  Checksums  $($ui.Sum)"
     Write-Host "  SHA-256    $($ui.Digest)"
-    Write-Host "  Image      $image (kept in Docker)"
 } catch {
     $message = $_.Exception.Message
     if ($ui.Timer) { Complete-BuildStep 'Stopped' 'FAIL' }

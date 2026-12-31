@@ -1,6 +1,8 @@
-# Azure AI Translator Offline Package Builder v2.0.1
+# Azure AI Translator Offline Package Builder v2.0.2
 
 在 Windows 選擇翻譯語言並製作離線套件，供 Windows 或 Linux 主機部署。預設為英文與繁體中文。全新建置需要可連網的建置機，以及已取得離線容器使用權的 Azure Translator 資源。部署端使用套件內的授權檔，無須輸入 API 金鑰。
+
+**v2.0.2 會在建置及驗證都成功後自動清理建置用 Docker 映像。** 不需額外參數。建置或驗證失敗時會保留映像。清理不會刪除磁碟上的映像 TAR、模型、授權或交付套件。詳見[自動清理規則](#建置後的-docker-image)。
 
 **直接執行即可開始新建置。** 在腳本所在目錄開啟 PowerShell，執行下列指令，先選語言，再依提示輸入 Translator 端點與金鑰。
 
@@ -12,7 +14,7 @@
 
 已有下載資料或 STEP 3 顯示 `other, exit 255` 時，可依[接續建置](#23-接續建置)執行 `-RecoverLocal`。即使缺少 `models.json`，只要必要檔案齊全，仍可在斷網容器內驗證並封裝。
 
-| 要做的事 | v2.0.1 的執行方式 | 會下載嗎？ |
+| 要做的事 | v2.0.2 的執行方式 | 會下載嗎？ |
 | --- | --- | --- |
 | 沿用既有建置 | [`-RecoverLocal <Build ID>` 或 `-Resume <Build ID>`](#23-接續建置) | 不會。缺件或驗證失敗就停止。 |
 | 從頭建置 | [直接執行腳本](#21-第一次建置) | 會下載映像檔、模型與授權。 |
@@ -526,7 +528,7 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 | --- | --- | --- |
 | `-Languages` | 互動選單，預設 `en,zh-Hant` | 可傳入逗號分隔的字串或 PowerShell 字串陣列。不能用於接續舊建置。 |
 | `-ImageTag` | `latest` | MCR 來源標籤。建置時記錄 Image ID，接續時固定使用該 ID。 |
-| `-UseLocalImage` | 關閉 | 跳過 `docker pull`，仍須下載模型與授權。 |
+| `-UseLocalImage` | 關閉 | 跳過 `docker pull`，仍須下載模型與授權。建置成功後保留自備的 MCR 來源標籤。 |
 | `-MaxAttempts` | `3` | 僅控制拉取映像檔的總嘗試次數，包含第一次，可設 1 至 8。 |
 | `-RetryDelaySeconds` | `60` | 拉取映像檔遇到暫時性錯誤時，首次重試前的等待秒數，之後每次加倍。 |
 | `-DownloadWatchdogMinutes` | `90` | 模型下載期間等待 Compose 程序的上限，可設 65 至 1440 分鐘。無法延長服務本身的時限。 |
@@ -535,7 +537,7 @@ Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
 
 ## 2.3 接續建置
 
-先確認使用 v2.0.1 的 `build-offline-package.ps1`。沿用原本的 `-BuildRoot`，將範例中的 Build ID 換成實際目錄名稱。請指定含有 `.translator-v2` 的上一層目錄。
+先確認使用 v2.0.2 的 `build-offline-package.ps1`。沿用原本的 `-BuildRoot`，將範例中的 Build ID 換成實際目錄名稱。請指定含有 `.translator-v2` 的上一層目錄。
 
 ```powershell
 $root = 'D:\TranslatorBuild'
@@ -550,7 +552,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 
 本機接續讀取 `build.json` 的語言清單，不會再顯示選單。尚未記錄語言清單的舊版建置沿用 `en,zh-Hant`。若要改變語言組合，請建立新批次。
 
-本機接續支援 v2.0.0、v2.0.1 及先前的本機修正版工作目錄。無法沿用 v1 的部分下載。請勿將 `local-` 前綴放入 Build ID。腳本不會呼叫 Azure 端點、執行 `docker pull`、下載模型或更新授權。
+v2.0.2 可接續 v2.0.0、v2.0.1-local、v2.0.1 和 v2.0.2 的工作目錄。無法沿用 v1 的部分下載。請勿將 `local-` 前綴放入 Build ID。腳本不會呼叫 Azure 端點、執行 `docker pull`、下載模型或更新授權。
 
 | 手上的資料 | 本機接續時的處理 |
 | --- | --- |
@@ -572,7 +574,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | 3　模型與授權 | 下載選定語言的模型與授權，或在接續時沿用原始資料。 |
 | 4　檔案驗證 | 解析環境設定中的 `MODELS` 和 `TRANSLATORSYSTEMCONFIG`，接受模型清單尾端的逗號。依選定語言驗證加密模型、對應 manifest、雙向 JSON 路由與授權。原檔留在原位。 |
 | 5　離線實測 | 使用 `network_mode: none`、`--pull never`、`DOWNLOADLICENSE=false`，唯讀掛載模型與授權，不提供金鑰或計費端點。容器就緒後讀取授權到期時間。透過 `docker exec` 在容器內呼叫 `/ready`，逐一測試英文與各選定語言的雙向 `/translate`。包含繁中時，另測試漢字與拼音雙向 `/transliterate`。通過後才建立本機 `models.json`。 |
-| 6　封裝 | 建立暫存壓縮檔，完整解壓，比對檔案清單和每個檔案的 SHA-256，再發布套件及校驗檔。 |
+| 6　封裝 | 建立暫存壓縮檔，完整解壓，比對檔案清單和每個檔案的 SHA-256，發布後再讀取成品並核對校驗檔。驗證成功後才清理建置映像。 |
 
 腳本不執行下載的環境檔，也不跟隨 `Config/current` 或 `Config/current.env` 連結。它會在驗證副本中，以同目錄下的 UUID 普通檔案建立兩份可跨平台使用的副本。驗證期間不開放主機連接埠。交付後請在目標主機依第 3 或第 5 章驗收。
 
@@ -594,9 +596,19 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 
 ### 建置後的 Docker Image
 
-腳本會在測試結束後執行 [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) 清除測試容器，保留本機映像。確認交付套件和校驗檔已保存、沒有其他容器或部署依賴該映像後，可在 Docker Desktop 的 Images 頁面移除。接續建置時若本機標籤不存在，腳本會從已驗證的本機映像 TAR 還原。
+STEP 5 結束時，腳本會用 [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) 移除測試容器。**映像會保留到 STEP 6 通過為止。** 若使用 `-RecoverLocal` 或 `-Resume` 且交付套件已存在，腳本會先完成離線實測，核對既有套件的 SHA-256，再執行相同的清理流程。
 
-同一個 Image ID 可能同時有 MCR 來源標籤及 `translator-offline:<tag>`。[Docker 映像移除說明](https://docs.docker.com/reference/cli/docker/image/rm/) 指出，移除其中一個標籤時，其餘標籤仍可保留映像。請勿為清除此套件而執行全域清理。使用 `-UseLocalImage` 開始新批次仍需指定的 MCR 來源標籤。
+1. 檢查是否有執行中或已停止的容器仍引用此映像或其衍生映像。若有，保留映像。
+2. 核對完整 Image ID，再移除 `translator-offline:<Image ID 前 12 碼>` 建置標籤。若該批次曾由腳本執行 `docker pull`，也會核對並移除同一個映像的 MCR 來源標籤。若 `latest` 等來源標籤已指向其他版本，腳本會略過它。
+3. 保留 `-UseLocalImage` 指定的自備來源標籤及其他無關標籤。接續舊版工作目錄時，若無法確認來源是否由腳本下載，只處理建置標籤。腳本使用 [`docker image rm --no-prune`](https://docs.docker.com/reference/cli/docker/image/rm/)，不強制刪除或執行全域清理。
+
+| 畫面狀態 | 意義 |
+| --- | --- |
+| `CLEAN` | 已確認該 Image ID 不在 Docker 的本機映像清單中。 |
+| `KEEP` | 仍有容器或其他標籤引用此映像，因此 Docker 保留了映像。 |
+| `WARN` | 無法安全清理或確認結果。可查看本次 Log，套件仍已通過驗證，結束碼為 `0`。 |
+
+自動清理只影響建置機的 Docker 映像。之後接續同一批次時，腳本可從已驗證的本機 TAR 以 `docker load` 還原建置標籤，不需要重抓映像。若要用 `-UseLocalImage` 開始另一批次，請先確認指定的 MCR 來源標籤仍在本機。
 
 ## 2.5 輸出與保護
 
@@ -629,13 +641,13 @@ compose_config/dotnet_translate/TranslateFiles/
 - 套件內含授權。請限制建置目錄和套件的存取權限，勿將模型、授權、金鑰或日誌提交至 Git。
 - 腳本不建立或覆寫 Compose 的 `.env`。新建置只在啟動下載時透過子程序環境傳入金鑰。具有 Docker 管理權限的人員可能在下載容器存在時看見金鑰。
 - 全新建置將下載結束碼、錯誤分類和幾個狀態欄位記在 `<Build ID>\download-status.json`，不保存原始 Docker 輸出。v2.0.0 的下載日誌仍在原本的 `archive\log-download-models_<Build ID>.log`。
-- 成功後保留來源、驗證副本、解壓副本與 Docker 快取。請以本次 `SUCCESS` 和結束碼 `0` 確認成功，勿只看舊校驗檔是否存在。
+- 成功後保留磁碟上的原始下載、驗證副本及解壓副本。請以主控台的 `READY`、日誌中的 `SUCCESS` 和結束碼 `0` 確認成功。Docker 映像的清理結果會另外顯示。
 
 ## 2.6 疑難排解
 
 | 現象 | 建議處理 |
 | --- | --- |
-| `Model download failed (other)`、`exit 255` | 先確認模型、設定及授權是否已寫入。v2.0.1 遇到未分類的 255 會繼續驗證，必須通過完整檢查及離線實測。v2.0.0 留下的檔案可依第 2.3 節接續。 |
+| `Model download failed (other)`、`exit 255` | 先確認模型、設定及授權是否已寫入。v2.0.2 遇到未分類的 255 會繼續驗證，必須通過完整檢查及離線實測。v2.0.0 留下的檔案可依第 2.3 節接續。 |
 | `current`、`current.env` 在 Windows 顯示 0 bytes | 可能是 Linux 符號連結。保留原狀，確認 Config 目錄內的兩個 UUID 檔案都在，不要自行建立空白檔。 |
 | `context deadline exceeded` | [Microsoft 容器 FAQ](https://learn.microsoft.com/zh-tw/azure/ai-services/containers/container-faq) 說明模型下載的一小時限制。請檢查網路與頻寬。單憑退出碼 255 無法判定逾時。 |
 | `exit 124` | 檢查 Docker、網路與外層 `-DownloadWatchdogMinutes`。超過該等待時間時腳本會停止本次下載。 |
