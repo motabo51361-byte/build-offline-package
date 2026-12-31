@@ -1,6 +1,6 @@
 # Azure AI Translator 離線套件建置與部署指南
 
-在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.5），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
+在可連網的 Windows 電腦執行 [`build-offline-package.ps1`](./build-offline-package.ps1)（v2.0.6），選擇語言並製作離線翻譯套件。把套件和校驗檔帶到 Windows 或 Linux 主機後，即可在內網提供翻譯 API。部署端使用套件內的授權檔，無須輸入 Azure 金鑰。
 
 | 你手上的資料 | 從哪裡開始 | 是否連線下載 |
 | --- | --- | --- |
@@ -212,11 +212,13 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | --- | --- |
 | `.translator-v2\<Build ID>\` | 移除本次的原始映像 TAR、模型、授權、設定和建置紀錄。 |
 | `.translator-v2\local-<Build ID>\` | 移除本次的驗證副本、檢查點、暫存檔及解壓查驗目錄。 |
-| `.translator-v2\builder.lock` | 保留這個零位元組的鎖定檔。程序結束時會釋放鎖定，檔案存在不代表仍在建置。 |
-| `.translator-v2\` 內其他批次 | 保持原狀。 |
+| `.translator-v2\builder.lock` 與 `.translator-v2\` | 若只剩零位元組的 `builder.lock`，腳本會釋放鎖定、刪除鎖檔，再移除空目錄。下次建置會自動重建。 |
+| `.translator-v2\` 內其他批次或檔案 | 保留工作目錄、鎖檔及其他資料，包括隱藏檔案。 |
 | 建置根目錄下的 `archive\` | 保留交付壓縮檔、SHA-256 校驗檔、TXT 報告及建置日誌。壓縮檔內仍有部署所需的映像 TAR、模型及授權。 |
 
-看到 `CLEAN Removed workspace for <Build ID>` 表示該批次的兩個工作目錄都已移除。若出現 `WARN Workspace cleanup incomplete`，請查閱 `Log` 中的路徑及原因。套件已通過驗證，但可能仍有部分工作檔案留在磁碟上。完成清理後，`.translator-v2` 目錄本身仍會存在。
+看到 `CLEAN Removed workspace for <Build ID>` 表示該批次的兩個工作目錄都已移除。若同一行顯示 `Removed empty .translator-v2.`，代表最外層工作目錄也已移除。
+
+若出現 `WARN Workspace cleanup incomplete`，套件已通過驗證，但有部分工作檔案未能清除。請查閱 `Log` 確認原因。若其他建置正在使用鎖檔，請等候該建置完成，不要手動刪除鎖檔。
 
 #### Docker 映像
 
@@ -241,7 +243,7 @@ Get-ChildItem -LiteralPath (Join-Path $root '.translator-v2') -Directory -Force 
 | `[Container image]` | MCR 來源、映像建置編號、平台、離線標籤、完整 Image ID 及映像 TAR 的 SHA-256。若有 OCI 版本標籤也會列出。即使來源是 `latest`，仍可用 Image ID 辨識實際映像。 |
 | `[Models]` | 逐一列出語言方向、用途、完整模型目錄和末尾的十位版本碼。另列出 manifest 提供的模型版本、訓練程式版本及訓練 ID。例如 `generalnn` 和 `generalnn_translit` 分別列為翻譯與轉寫模型。 |
 
-同一批次若在另一天接續成功，且報告只有剩餘天數或基準日不同，腳本會保留原檔，另存為 `package-info-<Build ID>-yyyy-MM-dd.txt`。請依主控台的 `Report` 路徑查閱。
+接續同一批次時，若報告僅有產生報告的腳本版本、剩餘天數或基準日不同，腳本會保留原檔，另存為 `package-info-<Build ID>-yyyy-MM-dd.txt`。請依主控台的 `Report` 路徑查閱。
 
 `Not reported` 表示來源未提供可辨識的值。`time zone not reported` 表示時間沒有附時區。報告不含 Azure 金鑰、端點、授權檔內容或原始日誌。請先核對報告的檔名及 `Package SHA-256` 與實際交付檔案一致。
 

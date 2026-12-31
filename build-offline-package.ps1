@@ -56,7 +56,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$version = '2.0.5'
+$version = '2.0.6'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
 $tarName = 'oci-azure-translator-text-translation.tar'
@@ -1231,8 +1231,8 @@ function Publish-PackageReport($Checkpoint, $ImageInfo) {
     if (Test-Path -LiteralPath $report) {
         Assert-Plain $report
         $previous = [IO.File]::ReadAllText($report, $utf8)
-        # A retry on another day must not overwrite the earlier snapshot.
-        $snapshot = '(?m)^(?:Days remaining|As of) +[^\r\n]*\r?\n'
+        # Preserve earlier snapshots across calendar days and v2.0.5 recovery.
+        $snapshot = '(?m)^(?:(?:Days remaining|As of) +[^\r\n]*|Report generator +v2\.0\.[56])\r?\n'
         if ($previous -cne $text -and ($previous -creplace $snapshot,'') -ceq ($text -creplace $snapshot,'')) {
             $report = Join-Path $archiveDir "package-info-$buildId-$($ui.LicenseDays.Date).txt"
         }
@@ -1281,6 +1281,42 @@ function Get-WorkspaceRemovalPlan([string]$Path, [string[]]$AllowedLinks) {
     Get-Item -LiteralPath $Path -Force -ErrorAction Stop
 }
 
+function Open-BuildLock {
+    $path = Join-Path $workRoot 'builder.lock'
+    try { return [IO.File]::Open($path,'OpenOrCreate','ReadWrite','None') }
+    catch [IO.DirectoryNotFoundException] {
+        # Another successful build may have removed its empty root between
+        # New-Folder and Open. Never retry a sharing violation or a recovery.
+        if (!$online) { throw }
+        New-Folder $workRoot
+        return [IO.File]::Open($path,'OpenOrCreate','ReadWrite','None')
+    }
+}
+
+function Remove-IdleWorkRoot {
+    $expected = [IO.Path]::GetFullPath((Join-Path $root '.translator-v2'))
+    $path = Join-Path $expected 'builder.lock'
+    if (!$success -or !$lock.CanWrite -or $workRoot -cne $expected -or $lock.Name -ine $path) {
+        throw 'Unexpected work directory or lock.'
+    }
+    # Enumerate all entries, including hidden ones, while still holding the lock.
+    Assert-CleanupDirectory $expected
+    $entries = [IO.DirectoryInfo]::new($expected).GetFileSystemInfos()
+    if ($entries.Length -ne 1 -or $entries[0].FullName -cne $path) { return $false }
+    $unsafe = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly
+    if (($entries[0].Attributes -band $unsafe) -or $lock.Length -ne 0) {
+        throw 'Expected an ordinary, empty builder.lock. Work directory retained.'
+    }
+
+    # On Windows another builder's exclusive handle blocks deletion. Never
+    # retry deletion or recursively remove a directory that became busy.
+    $lock.Dispose()
+    Assert-CleanupDirectory $expected
+    [IO.File]::Delete($path)
+    [IO.Directory]::Delete($expected,$false)
+    return $true
+}
+
 function Remove-VerifiedBuildWorkspace {
     if (!$success -or !$lock.CanWrite -or !$published.Package.CanRead -or !$published.Checksum.CanRead -or !$published.Report.CanRead -or
         $ui.Digest -cnotmatch '^[0-9a-f]{64}\z' -or
@@ -1325,6 +1361,7 @@ function Remove-VerifiedBuildWorkspace {
     if ((Test-Path -LiteralPath $staging) -or (Test-Path -LiteralPath $original)) {
         throw 'Workspace directories still exist.'
     }
+    return Remove-IdleWorkRoot
 }
 
 function Remove-VerifiedBuildImage {
@@ -1397,7 +1434,7 @@ try {
         foreach ($dir in $root,$workRoot,$sourceDir,$sourcePayload) { Assert-Plain $dir -Folder }
     }
     foreach ($dir in $root,$workRoot,$archiveDir) { New-Folder $dir }
-    $lock = [IO.File]::Open((Join-Path $workRoot 'builder.lock'),'OpenOrCreate','ReadWrite','None')
+    $lock = Open-BuildLock
     $runDir = Join-Path $workRoot "local-$buildId"
     New-Folder $runDir
     if (Get-ChildItem -LiteralPath $runDir -Force -Recurse -Attributes ReparsePoint | Select-Object -First 1) {
@@ -1415,7 +1452,7 @@ try {
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
-    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2','2.0.3','2.0.4',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2','2.0.3','2.0.4','2.0.5',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
     if ($null -ne $meta.PSObject.Properties['Languages']) {
         $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
     }
@@ -1509,9 +1546,10 @@ try {
     # Docker uses the staged package as its working directory. Clean files last,
     # still holding builder.lock and only on the verified success path.
     try {
-        Remove-VerifiedBuildWorkspace
+        $removedRoot = Remove-VerifiedBuildWorkspace
         $state = 'CLEAN'
         $detail = "Removed workspace for $buildId."
+        if ($removedRoot) { $detail += ' Removed empty .translator-v2.' }
     } catch {
         $state = 'WARN'
         $detail = "Workspace cleanup incomplete for $buildId. $($_.Exception.Message)"
