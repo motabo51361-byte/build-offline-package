@@ -5,10 +5,11 @@ Build or recover an Azure AI Translator offline package on Windows.
 .DESCRIPTION
 -RecoverLocal reads an existing v2 build and uses a separate local-<id> directory.
 -Resume is also local-only. Neither mode uses keys, endpoint checks or pull.
-Missing, ambiguous or changed input stops the build. The original workspace is retained.
+Missing, ambiguous or changed input stops the build and preserves the workspace.
 New builds prompt for languages, endpoint and key. English is always included.
-After verification, remove the unused build image and its matching pulled tag.
--UseLocalImage keeps the supplied source tag. Image TARs and downloads stay on disk.
+After successful offline tests and package verification, clean up the unused
+Docker image and this build's original and local working directories only.
+Packages, checksums and logs stay in archive. -UseLocalImage keeps the source tag.
 .PARAMETER Languages
 Comma-separated Translator language codes or a string array. Pass this parameter
 to skip the language menu. Recovery always uses the original build languages.
@@ -54,7 +55,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$version = '2.0.2'
+$version = '2.0.3'
 $service = 'azure-ai-translator'
 $repository = 'mcr.microsoft.com/azure-cognitive-services/translator/text-translation'
 $tarName = 'oci-azure-translator-text-translation.tar'
@@ -67,6 +68,7 @@ if ($online) { $buildId = (Get-Date -Format 'yyyyMMdd_HHmmss_') + [guid]::NewGui
 $project = 'tr' + $buildId.ToLowerInvariant()
 $logPath = $null
 $lock = $null
+$published = @{Package=$null; Checksum=$null}
 $success = $false
 $localOnly = !$online
 $buildLanguages = @('en','zh-Hant')
@@ -1002,6 +1004,24 @@ function Test-Offline($Settings) {
     }
 }
 
+function Lock-PackageFiles([string]$Package, [string]$Checksum) {
+    # Allow readers, but prevent replacement between final verification and cleanup.
+    Assert-Plain $Package
+    Assert-Plain $Checksum
+    $published.Package = [IO.File]::OpenRead($Package)
+    $published.Checksum = [IO.File]::OpenRead($Checksum)
+}
+
+function Test-PackageContents([string]$Archive, [string[]]$Expected) {
+    $verify = Join-Path $runDir ('verify-' + [guid]::NewGuid().ToString('N'))
+    New-Folder $verify
+    Show-Activity 'Extracting and comparing SHA-256'
+    Write-Status '  Checking full extraction and comparing SHA256 for every file.'
+    Invoke-Tar @('-xzf',$Archive,'-C',$verify)
+    Assert-SameFiles $Expected @(Get-Inventory $verify @('.'))
+    Assert-Plain (Join-Path $verify 'compose_config/dotnet_translate/TranslateFiles') -Folder
+}
+
 function Publish-Package($Checkpoint) {
     $members = @("archive/$tarName","archive/$yamlName",'azure-ai-translator/models','azure-ai-translator/license','compose_config/dotnet_translate/TranslateFiles')
     $expected = @($Checkpoint.Files) + @("$imageHash  archive/$tarName", "$(Get-Sha $runtimeYaml)  archive/$yamlName")
@@ -1021,10 +1041,13 @@ function Publish-Package($Checkpoint) {
     $ui.Sum = $sum
     if (Test-Path -LiteralPath $destination) {
         Show-Activity 'Verifying existing package'
-        Assert-Plain $destination
-        Assert-Plain $sum
+        Lock-PackageFiles $destination $sum
         $digest = Get-Sha $destination
         if ([IO.File]::ReadAllText($sum).Trim() -cne "$digest  $packageName") { throw 'Existing package checksum mismatch.' }
+        # A matching sidecar alone cannot prove that this package contains the
+        # same image, models and license as the workspace we are about to remove.
+        Assert-Free ((Get-TreeBytes $payload) + 256MB)
+        Test-PackageContents $destination $expected
         $ui.Digest = $digest
         Write-Status "  Existing archive verified against $sum. No overwrite."
         return
@@ -1032,17 +1055,11 @@ function Publish-Package($Checkpoint) {
     if (Test-Path -LiteralPath $sum) { throw "Checksum file already exists: $sum" }
     $serial = [guid]::NewGuid().ToString('N')
     $tempFile = Join-Path $runDir "package-$serial.partial"
-    $verify = Join-Path $runDir "verify-$serial"
     Assert-Free ([long](2.05 * (Get-TreeBytes $payload)) + 256MB)
     Assert-SameFiles $expected @(Get-Inventory $payload $members)
-    New-Folder $verify
     Show-Activity 'Compressing archive'
     Invoke-Tar (@('-czf',$tempFile,'--options','gzip:compression-level=1','-C',$payload) + $members)
-    Show-Activity 'Extracting and comparing SHA-256'
-    Write-Status '  Checking full extraction and comparing SHA256 for every file.'
-    Invoke-Tar @('-xzf',$tempFile,'-C',$verify)
-    Assert-SameFiles $expected @(Get-Inventory $verify @('.'))
-    if (![IO.Directory]::Exists((Join-Path $verify $members[-1]))) { throw 'Missing custom hotfix directory.' }
+    Test-PackageContents $tempFile $expected
     $digest = Get-Sha $tempFile
     $tempSum = Join-Path $runDir "checksums-$serial.tmp"
     [IO.File]::WriteAllText($tempSum, "$digest  $packageName" + [char]10, $utf8)
@@ -1051,6 +1068,7 @@ function Publish-Package($Checkpoint) {
         [IO.File]::Move($destination,$tempFile)
         throw
     }
+    Lock-PackageFiles $destination $sum
     if ([IO.File]::ReadAllText($sum).Trim() -cne "$digest  $packageName" -or (Get-Sha $destination) -cne $digest) {
         throw 'Published archive or checksum verification failed. Docker image retained.'
     }
@@ -1058,6 +1076,80 @@ function Publish-Package($Checkpoint) {
     Write-Status "  Package: $destination"
     Write-Status "  SHA256:  $digest"
     Write-Status "  Checksum file: $sum"
+}
+
+function Assert-CleanupDirectory([string]$Path) {
+    # Also reject redirected ancestors above the build root.
+    for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
+        if (!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Missing or linked cleanup directory: $($dir.FullName)"
+        }
+    }
+}
+
+function Get-WorkspaceRemovalPlan([string]$Path, [string[]]$AllowedLinks) {
+    # Enumerate one level at a time. Never descend into a junction or symlink.
+    Assert-CleanupDirectory $Path
+    foreach ($entry in Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($entry.PSIsContainer -or $entry.FullName -cnotin $AllowedLinks) {
+                throw "Unexpected link in build workspace: $($entry.FullName)"
+            }
+        } elseif ($entry.PSIsContainer) {
+            Get-WorkspaceRemovalPlan $entry.FullName $AllowedLinks
+            continue
+        }
+        if ($entry.Attributes -band [IO.FileAttributes]::ReadOnly) {
+            throw "Read-only workspace file: $($entry.FullName)"
+        }
+        $entry
+    }
+    # Children precede their parent. Delete only empty directories.
+    Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+}
+
+function Remove-VerifiedBuildWorkspace {
+    if (!$success -or !$lock.CanWrite -or !$published.Package.CanRead -or !$published.Checksum.CanRead -or
+        $ui.Digest -cnotmatch '^[0-9a-f]{64}\z' -or
+        $buildId -cnotmatch '^[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\z') {
+        throw 'Workspace cleanup requires a locked, verified build.'
+    }
+    $base = [IO.Path]::GetFullPath((Join-Path $root '.translator-v2'))
+    $original = Join-Path $base $buildId
+    $staging = Join-Path $base "local-$buildId"
+    $output = [IO.Path]::GetFullPath((Join-Path $root 'archive'))
+    $name = "package-azure-ai-translator-container-$buildId.tar.gz"
+    if ($workRoot -cne $base -or $sourceDir -cne $original -or $runDir -cne $staging -or
+        $published.Package.Name -ine $ui.Archive -or $published.Checksum.Name -ine $ui.Sum -or
+        $ui.Archive -cne (Join-Path $output $name) -or
+        $ui.Sum -cnotin @((Join-Path $output 'SHA256SUMS.txt'), (Join-Path $output "SHA256SUMS-$buildId.txt"))) {
+        throw 'Workspace or package path does not match this build.'
+    }
+    Assert-CleanupDirectory $original
+    Assert-CleanupDirectory $output
+    $record = Join-Path $original 'build.json'
+    Assert-Plain $record
+    if ((Read-Record $record).BuildId -cne $buildId) { throw 'Build marker changed before cleanup.' }
+
+    # The downloader creates two Linux file links. Unlink only these names,
+    # never follow them, and validate BOTH trees before deleting the first file.
+    $configDir = Join-Path $original 'package\azure-ai-translator\models\Config'
+    $links = @((Join-Path $configDir 'current'), (Join-Path $configDir 'current.env'))
+    $plan = @(Get-WorkspaceRemovalPlan $staging @())
+    $plan += @(Get-WorkspaceRemovalPlan $original $links)
+
+    foreach ($entry in $plan) {
+        $path = $entry.FullName
+        Assert-CleanupDirectory ([IO.Path]::GetDirectoryName($path))
+        if ($entry.PSIsContainer) {
+            [IO.Directory]::Delete($path, $false)
+        } else {
+            [IO.File]::Delete($path)
+        }
+    }
+    if ((Test-Path -LiteralPath $staging) -or (Test-Path -LiteralPath $original)) {
+        throw 'Workspace directories still exist.'
+    }
 }
 
 function Remove-VerifiedBuildImage {
@@ -1148,7 +1240,7 @@ try {
     }
     Assert-Plain $marker
     $meta = Read-Record $marker
-    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
+    if ($meta.Version -notin @('2.0.0','2.0.1-local','2.0.1','2.0.2',$version) -or $meta.BuildId -cne $buildId) { throw 'Incompatible checkpoint.' }
     if ($null -ne $meta.PSObject.Properties['Languages']) {
         $buildLanguages = @(Resolve-BuildLanguages $meta.Languages)
     }
@@ -1226,7 +1318,7 @@ try {
     Start-BuildStep 6 'Package' 'Checking inputs'
     Publish-Package $checkpoint
     Complete-BuildStep 'SHA-256 verified'
-    Write-Status 'SUCCESS. Original download and local verification workspace retained.'
+    Write-Status 'SUCCESS. Offline tests and package verification passed.'
     $success = $true
     # Cleanup is best effort: a Docker conflict cannot invalidate a verified package.
     try {
@@ -1237,6 +1329,18 @@ try {
     $color = switch ($cleanup.Label) { 'CLEAN' {'DarkGreen'} 'KEEP' {'DarkBlue'} default {'DarkYellow'} }
     Write-BuildBadge $cleanup.Label $cleanup.Message $color
     try { Write-Status "  $($cleanup.Label)  $($cleanup.Message)" } catch { Write-Warning 'Could not log the Docker cleanup result.' }
+    # Docker uses the staged package as its working directory. Clean files last,
+    # still holding builder.lock and only on the verified success path.
+    try {
+        Remove-VerifiedBuildWorkspace
+        $state = 'CLEAN'
+        $detail = "Removed workspace for $buildId."
+    } catch {
+        $state = 'WARN'
+        $detail = "Workspace cleanup incomplete for $buildId. $($_.Exception.Message)"
+    }
+    Write-BuildBadge $state $detail $(if ($state -eq 'CLEAN') { 'DarkGreen' } else { 'DarkYellow' })
+    try { Write-Status "  $state  $detail" } catch { Write-Warning 'Could not log the workspace cleanup result.' }
     Write-Host ''
     Write-BuildBadge 'READY' ("Package verified in " + (Format-Elapsed $ui.BuildTimer.Elapsed)) DarkGreen
     Write-Host "  Package    $($ui.Archive)"
@@ -1251,6 +1355,8 @@ try {
     }
     Write-Host "No automatic retry. Local-only recovery: -RecoverLocal $buildId with the same -BuildRoot."
 } finally {
+    if ($published.Checksum) { $published.Checksum.Dispose() }
+    if ($published.Package) { $published.Package.Dispose() }
     if ($null -ne $lock) { $lock.Dispose() }
     Clear-ActivityLine
     if ($logPath) { Write-Host "  Log        $logPath" }
